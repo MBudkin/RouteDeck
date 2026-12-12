@@ -47,12 +47,17 @@ def normalize_ip(ip: str) -> str:
     return str(addr)
 
 
+def domain_suffixes() -> dict:
+    """Общие правила для Python и интерфейса анализа."""
+    return {'multi': sorted(_MULTI_SUFFIXES), 'shared': sorted(_SHARED_SUFFIXES)}
+
+
 @lru_cache(maxsize=8192)
 def base_domain(name: str) -> str:
     """Домен, который стоит добавить в DNS-список: api.discord.gg -> discord.gg."""
     name = name.lower().rstrip('.')
     labels = name.split('.')
-    if len(labels) <= 2:
+    if len(labels) <= 2 or name in _SHARED_SUFFIXES:
         return name
     for suffix in _SHARED_SUFFIXES:
         if name.endswith('.' + suffix):

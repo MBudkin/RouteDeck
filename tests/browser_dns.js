@@ -55,6 +55,10 @@ window.addEventListener('load', async () => {
     try {
         await tick();
         $$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-dns'));
+        renderGroups();
+        const connect = $('#groups [data-action="settings"]');
+        check(connect?.getBoundingClientRect().bottom <= innerHeight && !$('#view-dns .toolbar').offsetHeight,
+              'На первом экране видна кнопка подключения, недоступные действия скрыты');
         state.settings = {has_password: true};
         state.connected = true;
         state.groups = [group(1, 8), group(2, 8)];
@@ -259,6 +263,102 @@ window.addEventListener('load', async () => {
         check($('#settings-form').router_host.value === '192.168.2.1' && !!$('[data-delete-router]'), 'Настройки открываются для активного роутера');
         $('#modal-root [data-close]').click();
 
+        box.style.width = '';
+        state.dnsView = 'cards';
+        state.groups = [
+            {...group(1), title: 'Рабочие приложения', entries: ['example.com'], routes: [], count: 1},
+            {...group(2), title: 'Тест', entries: ['a.example.com', '1.1.1.0/24'], count: 2},
+        ];
+        $('#dns-search').value = 'a.example.com';
+        renderGroups();
+        const hint = $('#dns-search-hint');
+        check(hint.textContent.includes('нет активного правила') && hint.textContent.includes('активно через')
+              && hint.textContent.includes('Рабочие приложения') && hint.textContent.includes('Тест'),
+              'Поиск показывает все подходящие списки и статус правил');
+        $('#dns-search').value = '1.1.1.9';
+        renderGroups();
+        check(hint.textContent.includes('1.1.1.0/24') && dnsShownGroups().length === 1,
+              'Адрес внутри подсети найден в подсказке и среди карточек');
+        $('#dns-search').value = '';
+        renderGroups();
+        $('[data-action="group-more"]').click();
+        check($('.ctx')?.textContent.includes('Скачать TXT') && $('.ctx')?.textContent.includes('Удалить список'),
+              'У карточки есть меню дополнительных действий с явным форматом TXT');
+        closeMenu();
+
+        const oldApi = api;
+        const tests = [];
+        let failPlan = false, finishPlan;
+        api = async (url, method, data) => {
+            tests.push({url, data});
+            if (url === '/api/parse-entries') return {valid: data.text.includes('пример.рф')
+                ? ['xn--e1afmkfd.xn--p1ai', '1.1.1.0/24', '1.1.1.0/25'] : ['example.org', '1.1.1.1'], invalid: []};
+            if (url === '/api/router/import/preview') {
+                if (failPlan) throw new Error('Проверка отклонена');
+                if (data.mode === 'merge') await new Promise((resolve) => { finishPlan = resolve; });
+                return {commands: 2, preview_id: data.mode, summary: {lists_removed: 1, lists_created: 1}};
+            }
+            if (url === '/api/router/import') return {summary: {}, backup: 'test.json'};
+            if (url === '/api/generate') return {files: []};
+            return oldApi(url, method, data);
+        };
+        const settle = () => new Promise((resolve) => setTimeout(resolve, 210));
+        openGroupCreate('пример.рф 1.1.1.0/24 1.1.1.0/25');
+        await settle();
+        check($('#group-preview').textContent.includes('3 записи') && tests.at(-1).url === '/api/parse-entries',
+              'Предпросмотр использует серверный разбор домена и двух подсетей');
+        const lastButton = $('#modal-root .modal-foot .primary');
+        lastButton.focus();
+        lastButton.dispatchEvent(new KeyboardEvent('keydown', {key: 'Tab', bubbles: true}));
+        check(document.activeElement === $('#modal-root [data-close]'), 'Фокус остаётся в диалоге');
+        $('#modal-root [data-close]').click();
+        await handleImportFile('mix.txt', 'example.org 1.1.1.1');
+        check($('[data-dom]')?.textContent.includes('(1)') && $('[data-ip]')?.textContent.includes('(1)'),
+              'Текстовый импорт предлагает обе части смешанного файла');
+        $('#modal-root [data-close]').click();
+
+        state.interfaces = [{id: 'wg', tunnel: true, description: 'VPN'}];
+        openImport({format: 1, groups: [{title: 'Work', entries: ['example.com']}],
+            interfaces: [{id: 'another', title: 'Remote'}], ip_routes: []}, 'example.json');
+        const importForm = $('#import-form'), submitPlan = $('button[form=import-form]');
+        check(submitPlan.disabled && $('select[data-src]', importForm).value === '',
+              'Ожидание плана блокирует импорт, незнакомому интерфейсу не назначается первый VPN');
+        await settle();
+        $('input[value="replace_all"]', importForm).click();
+        $('input[name="group"]', importForm).click();
+        finishPlan();
+        await tick();
+        check(submitPlan.disabled && $('#imp-summary').textContent.includes('Выберите'), 'Поздний ответ не разблокирует пустую замену');
+        failPlan = true;
+        $('input[name="group"]', importForm).click();
+        await settle();
+        check(submitPlan.disabled && $('#imp-summary').textContent.includes('Проверка отклонена'),
+              'При ошибке предпросмотра замена недоступна');
+        failPlan = false;
+        importForm.dispatchEvent(new Event('change', {bubbles: true}));
+        await settle();
+        check(!submitPlan.disabled && $('#imp-summary').textContent.includes('Будет удалено'), 'Работает только актуальный расчёт удаления');
+        submitPlan.click();
+        await tick();
+        const dialog = $('#modal-root').lastElementChild;
+        check(dialog.textContent.includes('Дача') && dialog.textContent.includes('Будет удалено')
+              && !tests.some((r) => r.url === '/api/router/import'), 'Перед заменой видны роутер и число удалений, записи ещё нет');
+        $('[data-ok]', dialog).click();
+        await tick();
+        check(tests.find((r) => r.url === '/api/router/import')?.data.preview_id === 'replace_all',
+              'Применяется именно подтверждённый план');
+        $('#modal-root [data-close]').click();
+
+        state.sitesSelected.clear();
+        $('#merge-all').checked = false;
+        await downloadBats();
+        check(!tests.at(-1).data.merge_all && !tests.at(-1).data.site_ids.length, 'Все сайты без объединения получают отдельные BAT');
+        $('#merge-all').checked = true;
+        await downloadBats();
+        check(tests.at(-1).data.merge_all, 'Объединение BAT включается переключателем');
+        await downloadBats(17);
+        check(!tests.at(-1).data.merge_all && tests.at(-1).data.site_ids[0] === 17, 'Кнопка в строке формирует BAT по ID страницы');
+        api = oldApi;
         const params = new URLSearchParams(location.search);
         if (params.has('preview')) {
             state.groups = [group(1, 10), group(2, 14), group(3, 10)];

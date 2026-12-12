@@ -306,7 +306,7 @@ window.addEventListener('load', async () => {
         for (let n = 0; n < 20 && $('#ip-merge-form'); n++) await tick();
         await tick();
         const merged = ipFixture.requests.filter((r) => r.url === '/api/router/ip-routes/comment').pop().payload;
-        assert(JSON.stringify(merged) === JSON.stringify({indices: ['2', '4'], comment: 'Общая группа'}) && !state.ipSelected.size
+        assert(merged.indices.join(',') === '2,4' && merged.expected_routes.length === 2 && merged.comment === 'Общая группа' && !state.ipSelected.size
                && ipGroupRoutes('Общая группа').length === 2, 'Выбранные маршруты переходят в одну группу');
 
         state.ipSelected.clear();
@@ -346,6 +346,30 @@ window.addEventListener('load', async () => {
         state.ipSelected.clear();
         invalidateIpRoutes();
         await loadIpRoutes();
+        $('#ip-search').value = '91.108.4.10';
+        renderIpRoutes();
+        $('[data-action="ipg-select"][data-comment="Telegram"]').click();
+        assert(state.ipSelected.size === 1 && state.ipSelected.has('12') && $('.ipg .badge').textContent.includes('1 из 6'),
+               'Флажок группы учитывает фильтр и показывает размер выборки');
+        $('[data-action="ipg-select-all"]').click();
+        assert(state.ipSelected.size === 6, 'Всю группу можно выбрать отдельной командой');
+        ipMaster.click();
+        assert(state.ipSelected.size === 5 && !state.ipSelected.has('12'), 'Верхний флажок снимает выбор видимых адресов');
+        state.ipSelected.clear();
+        $('#ip-search').value = '';
+        renderIpRoutes();
+        for (const flags of [{metric: 70}, {auto: false}, {reject: true}, {enabled: false}, {gateway: '1.1.1.1'}]) {
+            const broad = r('30', '1.1.1.0/24', '', 'Wireguard0');
+            const narrow = r('31', '1.1.1.1/32', '', 'Wireguard0', flags);
+            assert(!ipDuplicates([broad, narrow]).get('31')?.removable
+                   && ipDuplicates([broad, {...narrow, destination: broad.destination}]).get('31')?.kind === 'conflict',
+                   'Разные параметры сохраняются при очистке ' + JSON.stringify(flags));
+        }
+        const cache = cachedIpDuplicates(state.ipRoutes);
+        assert(cache === cachedIpDuplicates(state.ipRoutes), 'Фильтр не пересчитывает повторы без изменения данных');
+        state.ipRoutes[0].enabled = false;
+        assert(!cachedIpDuplicates(state.ipRoutes).has('12'), 'Изменение состояния сбрасывает расчёт повторов');
+        state.ipRoutes[0].enabled = true;
         const notes = ipDuplicates();
         const kinds = Object.fromEntries([...notes].map(([i, n]) => [i, n.kind]));
         assert(JSON.stringify(kinds) === JSON.stringify({16: 'same', 14: 'conflict', 15: 'conflict', 12: 'covered'}),
@@ -361,16 +385,18 @@ window.addEventListener('load', async () => {
         dupsBtn.click();
         const dupForm = $('#ip-dups-form');
         const dupSubmit = $('#modal-root .modal-foot .danger');
-        assert(dupForm && $$('.ip-dup-set', dupForm).length === 1 && $('.ip-dup-set input[value="14"]', dupForm).checked
-               && $$('input[name="x"]:checked', dupForm).length === 2 && dupSubmit.textContent.includes('Удалить 3 маршрута'),
-               'Окно повторов предлагает оставить маршрут основной группы и удалить лишние');
-        $('.ip-dup-set input[value=""]', dupForm).click();
-        assert(dupSubmit.textContent.includes('Удалить 2 маршрута'), '«Оставить все» исключает конфликт из удаления');
+        assert(dupForm && $$('.ip-dup-set', dupForm).length === 1 && $('.ip-dup-set input[value=""]', dupForm).checked
+               && $$('input[name="x"]:checked', dupForm).length === 1 && dupSubmit.textContent.includes('Удалить 1 маршрут'),
+               'По умолчанию выбран только точный повтор, особые маршруты и пересечения сохраняются');
+        $('input[name="x"][value="12"]', dupForm).click();
+        assert(dupSubmit.textContent.includes('Удалить 2 маршрута'), 'Маршрут внутри подсети можно выбрать вручную');
         $('.ip-dup-set input[value="15"]', dupForm).click();
         dupForm.requestSubmit();
         for (let n = 0; n < 20 && $('#ip-dups-form'); n++) await tick();
         await tick();
         const dropped = ipFixture.requests.filter((x) => x.url === '/api/router/ip-routes/delete').pop().payload.indices;
+        const deletion = ipFixture.requests.filter((x) => x.url === '/api/router/ip-routes/delete').pop().payload;
+        assert(deletion.expected_table.length === 11 && deletion.expected_routes.length === 3, 'При очистке передаётся сверяемый снимок');
         assert(JSON.stringify([...dropped].sort()) === JSON.stringify(['12', '14', '16']) && !$('#ip-dups-form'),
                'Удаляются выбранный конфликтующий маршрут и лишние повторы');
         assert($('#ip-dups-btn').hidden && !ipDuplicates().size && $$('.ip-row').length === 8, 'После удаления повторов кнопка скрывается');

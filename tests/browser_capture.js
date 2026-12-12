@@ -155,6 +155,51 @@ window.addEventListener('load', async () => {
         const sentBefore = autoRequests().length;
         await capAutoAdd();
         assert(autoRequests().length === sentBefore, 'Повторное автодобавление не отправляет те же адреса');
+        assert(baseDomain('demo.cloudapp.azure.com') === 'demo.cloudapp.azure.com'
+               && baseDomain('a.b.cdn.cloudflare.net') === 'b.cdn.cloudflare.net'
+               && baseDomain('cloudapp.azure.com') === 'cloudapp.azure.com'
+               && baseDomain('stage.example.co.uk') === 'example.co.uk', 'Облачные домены и составные зоны защищены от избыточного объединения');
+        const originalApi = api;
+        const oldConnection = state.settings;
+        const oldRoutes = state.ipRoutes;
+        let ipAttempts = 0, releaseDns;
+        cap.autoDone.clear();
+        api = async (url, method, data) => {
+            if (method === 'POST' && url === '/api/router/groups') return new Promise((resolve) => { releaseDns = resolve; });
+            if (method === 'POST' && url === '/api/router/ip-routes') ipAttempts++;
+            return originalApi(url, method, data);
+        };
+        const beforeSwitch = capAutoAdd();
+        await tick();
+        assert(typeof releaseDns === 'function', 'Первый запрос на добавление домена начался');
+        resetRouterState();
+        state.settings = {...oldConnection, active_router: 'another'};
+        state.connected = true;
+        state.ipRoutes = oldRoutes;
+        releaseDns({});
+        await beforeSwitch;
+        assert(ipAttempts === 0 && !cap.autoAdd && !cap.autoDone.size, 'При смене роутера отложенный ответ не вызывает записи IP на новом роутере');
+        state.settings = oldConnection;
+        cap.autoAdd = true;
+        api = async (url, method, data) => {
+            if (url === '/api/router/ip-routes' && method === 'POST' && ++ipAttempts === 1) throw new Error('Сбой IP');
+            return originalApi(url, method, data);
+        };
+        await capAutoAdd();
+        assert(!cap.autoAdd && cap.autoError.includes('Сбой IP') && !cap.autoDone.has('Discord\n1.1.1.0/24'),
+               'Ошибка приостанавливает запись и не помечает IP как успешный');
+        cap.autoAdd = true;
+        cap.autoError = '';
+        await capAutoAdd();
+        assert(ipAttempts > 1 && cap.autoDone.has('Discord\n1.1.1.0/24'), 'Повтор после перечитывания отправляет пропущенный IP');
+        const oldVisible = capVisible;
+        capVisible = () => false;
+        cap.timer = null;
+        scheduleCapPoll();
+        assert(cap.timer, 'Автодобавление продолжает опрос вне вкладки анализа');
+        clearTimeout(cap.timer);
+        capVisible = oldVisible;
+        api = originalApi;
         loadOverview = realOverview;
         cap.autoAdd = false;
         cap.selDomains = keptSelection;
@@ -306,14 +351,16 @@ window.addEventListener('load', async () => {
         assert(!!menuItem('Выключить маршрут 8.8.8.8/32') && !!menuItem('Удалить маршрут 8.8.8.0/24'), 'Меню IP предлагает выключить или удалить каждый маршрут, через который он идёт');
         menuItem('Выключить маршрут 8.8.8.8/32').click();
         await tick();
-        assert(JSON.stringify(requests('/api/router/ip-routes/toggle').pop()) === JSON.stringify({indices: ['r2'], enabled: false})
+        const ipToggle = requests('/api/router/ip-routes/toggle').pop();
+        assert(ipToggle.indices.join(',') === 'r2' && !ipToggle.enabled && ipToggle.expected_routes[0].index === 'r2'
                && state.ipRoutes.find((r) => r.index === 'r2').enabled === false, 'Маршрут выключается из анализа программы');
         await new Promise((resolve) => setTimeout(resolve, 450));
         $('[data-action="cap-row-menu"]', row('[data-cap-dom="discord.com"]')).click();
         assert(!!menuItem('Удалить discord.com из списка') && !!menuItem('Выключить весь список «Discord»'), 'Меню домена предлагает удалить запись или выключить список');
         menuItem('Выключить весь список «Discord»').click();
         await tick();
-        assert(JSON.stringify(requests('/api/router/dns-routes/toggle').pop()) === JSON.stringify({indices: ['d1'], enabled: false})
+        const dnsToggle = requests('/api/router/dns-routes/toggle').pop();
+        assert(dnsToggle.indices.join(',') === 'd1' && !dnsToggle.enabled && dnsToggle.expected_routes[0].index === 'd1'
                && row('[data-cap-dom="discord.com"]').textContent.includes('выключен'), 'Список выключается, домен отмечен выключенным');
         row('[data-cap-dom="discord.com"]').dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, clientX: 20, clientY: 20}));
         assert(!!menuItem('Включить весь список «Discord»'), 'Правый клик по строке открывает то же меню');
@@ -327,7 +374,8 @@ window.addEventListener('load', async () => {
         confirmDialog = async (text) => { confirmText = text; return true; };
         await actions['cap-ip-remove']($('[data-action="cap-ip-remove"]', $('#cap-results')));
         const deletedEntries = window.testRequests.filter((r) => r.url === '/api/router/groups/g1/entries').pop().payload;
-        assert(JSON.stringify(requests('/api/router/ip-routes/delete').pop()) === JSON.stringify({indices: ['r2', 'r1']})
+        const removed = requests('/api/router/ip-routes/delete').pop();
+        assert(JSON.stringify(removed.indices) === JSON.stringify(['r2', 'r1']) && removed.expected_routes.length === 2
                && JSON.stringify(deletedEntries) === JSON.stringify({entries: ['1.1.1.0/24']}) && confirmText.includes('Подсеть убирается целиком'),
                'Удаление IP убирает все маршруты и записи списков, через которые он шёл, после подтверждения');
         assert(!state.ipRoutes.length && !findGroup('g1').entries.includes('1.1.1.0/24') && !$('[data-action="cap-row-menu"]', row('[data-cap-ip="8.8.8.8"]'))

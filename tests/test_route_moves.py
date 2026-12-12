@@ -33,6 +33,7 @@ class Router(KeeneticClient):
         super().__init__('router.invalid', 'test', '')
         self.ip = copy.deepcopy(list(ip))
         self.dns = copy.deepcopy(list(dns))
+        self.lists = [DomainGroup('group', 'Sites', ['example.org'])]
         self.available = ['old', 'new', 'other']
         self.writes = []
         self.counter = 10000
@@ -54,7 +55,7 @@ class Router(KeeneticClient):
         return {'model': 'Test', 'release': '5.0'}
 
     def groups(self):
-        return [DomainGroup('group', 'Sites', ['example.org'])]
+        return copy.deepcopy(self.lists)
 
     def ip_routes(self):
         if self.read_error:
@@ -73,6 +74,15 @@ class Router(KeeneticClient):
             error = None
             added = False
             for command in commands:
+                if 'object-group' in command:
+                    group = command['object-group']['fqdn']
+                    if group.get('no'):
+                        self.lists = [g for g in self.lists if g.name != group['name']]
+                    else:
+                        name, values = next(iter(group.items()))
+                        self.lists.append(DomainGroup(name, values['description'],
+                                                      [v['address'] for v in values['include']]))
+                    continue
                 kind = 'ip' if 'ip' in command else 'dns-proxy'
                 data = command[kind]['route']
                 rows = self.ip if kind == 'ip' else self.dns
@@ -537,6 +547,64 @@ class ApiTests(unittest.TestCase):
 
     def post(self, url, **data):
         return self.client.post(url, json=data)
+
+    def test_rename_sends_no_entries(self):
+        with patch.object(self.router, 'write') as write:
+            res = self.client.put('/api/router/groups/group', json={'title': 'New'})
+            self.assertEqual(res.status_code, 200)
+            write.assert_called_once_with([{'object-group': {'fqdn': {'group': {'description': 'New'}}}}])
+
+    def test_stale_dns_edit_and_competing_append(self):
+        path = '/api/router/groups/group'
+        res = self.client.put(path, json={'entries': [], 'expected_title': 'Sites', 'expected_entries': []})
+        self.assertEqual(res.status_code, 400)
+        groups = [DomainGroup('group', 'Sites', ['a.org']), DomainGroup('group', 'Sites', ['a.org', 'b.org'])]
+        with patch.object(self.router, 'get_group', side_effect=groups):
+            res = self.post(path + '/entries', entries='c.org')
+        self.assertEqual(res.status_code, 502)
+        self.assertFalse(self.router.writes)
+
+    def test_delete_stale_selection_and_changed_cover(self):
+        path = '/api/router/ip-routes/delete'
+        row = self.router.ip[0].to_dict()
+        self.router.ip[0].destination = '1.1.1.1/32'
+        self.assertEqual(self.post(path, indices=['1'], expected_routes=[row]).status_code, 502)
+        current = self.router.ip[0].to_dict()
+        self.router.ip.append(ip('2', '1.1.1.0/24'))
+        self.assertEqual(self.post(path, indices=['1'], expected_routes=[current],
+                                   expected_table=[current]).status_code, 502)
+        self.assertFalse(self.router.writes)
+        self.assertEqual(self.post(path, indices=['1'], expected_routes=[current]).status_code, 200)
+
+    def test_stale_indices_cannot_change_flags_name_or_dns_rule(self):
+        ip_row = self.router.ip[0].to_dict()
+        dns_row = self.router.dns[0].to_dict()
+        self.router.ip[0].metric = 99
+        self.router.dns[0].group = 'other'
+        for path, data in [
+            ('ip-routes/toggle', dict(indices=['1'], enabled=False, expected_routes=[ip_row])),
+            ('ip-routes/comment', dict(indices=['1'], comment='New', expected_routes=[ip_row])),
+            ('dns-routes/toggle', dict(index='dns1', enabled=True, expected_routes=[dns_row])),
+            ('dns-routes/delete', dict(index='dns1', expected_routes=[dns_row])),
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(self.post('/api/router/' + path, **data).status_code, 502)
+        self.assertFalse(self.router.writes)
+
+    def test_import_needs_current_preview_and_backup(self):
+        path = '/api/router/import'
+        data = dict(mode='replace_all', groups=[], interface_map={'wg': 'new'},
+                    data={'format': 1, 'groups': [], 'ip_routes': [
+                        {'destination': '1.1.1.1/32', 'interface': 'wg', 'metric': None, 'gateway': ''}]})
+        preview = self.post(path + '/preview', **data).get_json()
+        self.assertEqual(self.post(path, **data).status_code, 400)
+        self.router.ip[0].comment = 'new name'
+        self.assertEqual(self.post(path, preview_id=preview['preview_id'], **data).status_code, 400)
+        self.assertFalse(self.router.writes)
+        data['preview_id'] = self.post(path + '/preview', **data).get_json()['preview_id']
+        res = self.post(path, **data)
+        self.assertEqual(res.status_code, 200, res.json)
+        self.assertTrue(Path(res.json['backup']).exists())
 
     def test_backup_exists_before_first_move_command(self):
         import json

@@ -19,6 +19,7 @@ x-ndw4-interactive) и после переноса хранения пароля
     ip route                        - статические IPv4-маршруты
 """
 
+from functools import wraps
 import hashlib
 import ipaddress
 import logging
@@ -187,6 +188,14 @@ def parse_entries(text_or_list: Any) -> Dict[str, List[str]]:
 
 
 # === Клиент ===
+
+def serialized(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return locked
+
 
 class KeeneticClient:
     """HTTP-клиент RCI API роутера Keenetic с автоматическим входом."""
@@ -465,8 +474,9 @@ class KeeneticClient:
             n += 1
         return f'domain-list{n}'
 
+    @serialized
     def set_group_entries(self, name: str, entries: Iterable[str],
-                          description: Optional[str] = None) -> DomainGroup:
+                          description: Optional[str] = None, *, expected=None) -> DomainGroup:
         """Записывает список целиком (добавленные и удалённые записи)."""
         entries = list(dict.fromkeys(entries))
         if len(entries) > MAX_GROUP_ENTRIES:
@@ -475,33 +485,37 @@ class KeeneticClient:
                 f'(сейчас {len(entries)}). Разделите список на несколько.')
 
         current = self.get_group(name)
+        if current is None or (expected is not None and current != expected):
+            raise KeeneticError('Список изменился на роутере. Обновите данные и повторите действие.')
         body: Dict[str, Any] = {}
         commands = []
         if description is not None:
             body['description'] = description
 
-        if current is None:
+        previous = set(current.entries)
+        if previous - set(entries):
+            commands.append({'object-group': {'fqdn': {name: {'include': {'no': True}}}}})
             body['include'] = [{'address': e} for e in entries]
         else:
-            removed = set(current.entries) - set(entries)
-            if removed:
-                # Штатный способ: очистить include и записать заново.
-                commands.append({'object-group': {'fqdn': {name: {'include': {'no': True}}}}})
-                body['include'] = [{'address': e} for e in entries]
-            else:
-                added = [e for e in entries if e not in set(current.entries)]
-                if added:
-                    body['include'] = [{'address': e} for e in added]
+            added = [e for e in entries if e not in previous]
+            if added:
+                body['include'] = [{'address': e} for e in added]
 
         if body:
             commands.append({'object-group': {'fqdn': {name: body}}})
         if commands:
             self.write(commands)
-        return DomainGroup(name=name,
-                           description=description if description is not None
-                           else (current.description if current else ''),
-                           entries=entries)
+        return DomainGroup(name, description if description is not None else current.description, entries)
 
+    @serialized
+    def rename_group(self, name, title):
+        current = self.get_group(name)
+        if current is None or not title:
+            raise ValueError('Укажите название существующего списка')
+        self.write([{'object-group': {'fqdn': {name: {'description': title}}}}])
+        return replace(current, description=title)
+
+    @serialized
     def create_group(self, description: str, entries: Iterable[str],
                      interface: Optional[str] = None,
                      auto: bool = True, reject: bool = False) -> DomainGroup:
@@ -521,6 +535,7 @@ class KeeneticClient:
         self.write(commands)
         return DomainGroup(name=name, description=description, entries=entries)
 
+    @serialized
     def merge_groups(self, target: str, sources: Iterable[str], title: Optional[str] = None) -> Dict[str, Any]:
         """
         Объединяет списки: записи sources переходят в target, sources удаляются.
@@ -536,22 +551,55 @@ class KeeneticClient:
         if len(entries) > MAX_GROUP_ENTRIES:
             raise ValueError(f'В объединённом списке будет {len(entries)} записей, а Keenetic принимает '
                              f'не больше {MAX_GROUP_ENTRIES}. Выберите меньше списков.')
-        group = self.set_group_entries(target, entries, title or None)
         routes = self.dns_routes()
-        used = {r.interface for r in routes if r.group == target}
-        moved = 0
+        desired = {}
+        selected = {*sources, target}
         for r in routes:
-            if r.group in sources and r.interface not in used:
-                self.add_dns_route(target, r.interface, auto=r.auto, reject=r.reject)
-                used.add(r.interface)
-                moved += 1
-        for name in sources:
-            self.delete_group(name)
-        return {'group': group, 'removed': sources, 'rules_moved': moved, 'entries': len(entries)}
+            if r.group not in selected:
+                continue
+            rule = replace(r, index='', group=target)
+            if r.interface in desired and desired[r.interface] != rule:
+                raise KeeneticError('У списков разные параметры правила на одном подключении. '
+                                    'Согласуйте включение, автоматический и эксклюзивный режимы.')
+            desired[r.interface] = rule
+        old = {r.interface for r in routes if r.group == target}
+        additions = [_dns_command(rule) for iface, rule in desired.items() if iface not in old]
+        group = self.set_group_entries(target, entries, title or None, expected=groups[target])
+        if additions:
+            self.write(additions)
 
+        def confirmed(state):
+            current, rules = state
+            actual = current.get(target)
+            target_rules = [r for r in rules if r.group == target]
+            return (actual and actual.title == group.title and set(actual.entries) == set(entries)
+                    and len(target_rules) == len(desired)
+                    and all(_dns_binding_matches(target_rules, r) for r in desired.values()))
+
+        def read():
+            return {g.name: g for g in self.groups()}, self.dns_routes()
+
+        current, rules = _wait_route_state(read, confirmed,
+                                           'Объединение не подтверждено. Исходные списки сохранены.')
+
+        def source_rules(rows):
+            return sorted((r.group, r.interface, r.enabled, r.auto, r.reject)
+                          for r in rows if r.group in sources)
+
+        if (any(current.get(n) != groups[n] for n in sources)
+                or source_rules(rules) != source_rules(routes)):
+            raise KeeneticError('Исходные списки изменились. Удаление остановлено.')
+        commands = [_delete_dns_command(r) for r in rules if r.group in sources]
+        commands.extend({'object-group': {'fqdn': {'name': name, 'no': True}}} for name in sources)
+        self.write(commands)
+        _wait_route_state(read, lambda state: confirmed(state) and not source_rules(state[1])
+                          and not set(sources).intersection(state[0]),
+                          'Не удалось подтвердить удаление исходных списков. Обновите данные.')
+        return {'group': group, 'removed': sources, 'rules_moved': len(additions), 'entries': len(entries)}
+
+    @serialized
     def delete_group(self, name: str) -> None:
-        commands = [{'dns-proxy': {'route': {'index': r.index, 'no': True}}}
-                    for r in self.dns_routes() if r.group == name and r.index]
+        commands = [_delete_dns_command(r) for r in self.dns_routes() if r.group == name]
         commands.append({'object-group': {'fqdn': {'name': name, 'no': True}}})
         self.write(commands)
 
@@ -581,16 +629,27 @@ class KeeneticClient:
     def set_dns_route_enabled(self, index: str, enabled: bool) -> None:
         self.write([{'dns-proxy': {'route': {'disable': {'index': index, 'no': enabled}}}}])
 
-    def set_dns_routes_enabled(self, indices: Iterable[str], enabled: bool) -> int:
+    @serialized
+    def set_dns_routes_enabled(self, indices: Iterable[str], enabled: bool, expected_routes=None) -> int:
         """Включает или выключает правила DNS-маршрутизации одним пакетом."""
+        indices = list(indices)
+        if expected_routes is not None:
+            _selected_routes(self.dns_routes(), indices, expected_routes)
         commands = [{'dns-proxy': {'route': {'disable': {'index': i, 'no': enabled}}}}
                     for i in dict.fromkeys(indices) if i]
         if commands:
             self.write(commands)
         return len(commands)
 
-    def delete_dns_route(self, index: str) -> None:
-        self.write([{'dns-proxy': {'route': {'index': index, 'no': True}}}])
+    @serialized
+    def delete_dns_route(self, index: str, expected_routes) -> None:
+        if not index or not expected_routes:
+            raise ValueError('Обновите список и выберите правило заново')
+        routes = self.dns_routes()
+        selected, = _selected_routes(routes, [index], expected_routes)
+        if not _dns_binding_matches(routes, selected):
+            raise KeeneticError('На этом подключении есть несколько правил списка. Проверьте их на роутере.')
+        self.write([_delete_dns_command(selected)])
 
     def _require_interface(self, interface: str) -> None:
         if not interface or interface not in {i['id'] for i in self.interfaces()}:
@@ -757,6 +816,7 @@ class KeeneticClient:
             ))
         return routes
 
+    @serialized
     def add_ip_routes(self, destinations: Iterable[str], interface: str,
                       auto: bool = True, comment: str = '') -> Dict[str, int]:
         """
@@ -764,13 +824,15 @@ class KeeneticClient:
         существующего маршрута нет описания, а новое передано - оно дописывается.
         """
         current = {r.destination: r for r in self.ip_routes()}
-        commands, added, updated, skipped = [], 0, 0, 0
+        commands, added, updated, skipped, invalid = [], 0, 0, 0, 0
         for dest in destinations:
             try:
                 net = ipaddress.ip_network(dest, strict=False)
             except ValueError:
+                invalid += 1
                 continue
             if net.version != 4 or net.prefixlen == 0:
+                invalid += 1
                 continue
             if not is_routable(net):
                 skipped += 1
@@ -791,9 +853,18 @@ class KeeneticClient:
             self.write(commands)
         if skipped:
             logger.warning('Пропущено локальных адресов при добавлении маршрутов: %s', skipped)
-        return {'added': added, 'updated': updated, 'skipped': skipped}
+        result = {'added': added, 'updated': updated, 'skipped': skipped}
+        if invalid:
+            result['invalid'] = invalid
+        return result
 
-    def delete_ip_routes(self, indices: Iterable[str]) -> int:
+    @serialized
+    def delete_ip_routes(self, indices: Iterable[str], expected_routes, expected_table=None) -> int:
+        indices = list(indices)
+        rows = self.ip_routes()
+        _selected_routes(rows, indices, expected_routes)
+        if expected_table is not None:
+            _selected_routes(rows, [r.index for r in rows], expected_table)
         commands = [{'ip': {'route': {'index': i, 'no': True}}}
                     for i in dict.fromkeys(indices) if i]
         if commands:
@@ -857,13 +928,14 @@ class KeeneticClient:
             logger.info('Перенос IP-маршрутов на %s подтверждён: %s', interface, len(routes))
             return len(routes)
 
-    def set_ip_routes_comment(self, indices: Iterable[str], comment: str) -> int:
+    @serialized
+    def set_ip_routes_comment(self, indices: Iterable[str], comment: str, expected_routes=None) -> int:
         """
         Задаёт описание маршрутам. Маршрут с тем же адресом и интерфейсом
         записывается повторно - KeeneticOS обновляет его параметры на месте.
         """
-        wanted = set(indices)
-        routes = [r for r in self.ip_routes() if r.index in wanted and r.comment != comment]
+        selected = _selected_routes(self.ip_routes(), indices, expected_routes)
+        routes = [r for r in selected if r.comment != comment]
         if routes:
             self.write([ip_route_command(r, comment=comment) for r in routes])
         return len(routes)
@@ -871,8 +943,12 @@ class KeeneticClient:
     def set_ip_route_enabled(self, index: str, enabled: bool) -> None:
         self.set_ip_routes_enabled([index], enabled)
 
-    def set_ip_routes_enabled(self, indices: Iterable[str], enabled: bool) -> int:
+    @serialized
+    def set_ip_routes_enabled(self, indices: Iterable[str], enabled: bool, expected_routes=None) -> int:
         """Включает или выключает маршруты одним пакетом (маршрут остаётся в настройках)."""
+        indices = list(indices)
+        if expected_routes is not None:
+            _selected_routes(self.ip_routes(), indices, expected_routes)
         commands = [{'ip': {'route': {'disable': {'index': i, 'no': enabled}}}}
                     for i in dict.fromkeys(indices) if i]
         if commands:

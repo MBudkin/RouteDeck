@@ -1,4 +1,4 @@
-/* Sites4Router v2 — фронтенд */
+/* RouteDeck */
 'use strict';
 
 // ============================================================ утилиты
@@ -89,6 +89,7 @@ function relTime(value) {
 
 function normalizeEntry(raw) {
     let v = String(raw || '').trim().toLowerCase();
+    if (isIp(v)) return v;
     v = v.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split(/[/?#]/)[0].replace(/:\d+$/, '').replace(/^\*\./, '').replace(/^www\./, '').replace(/\.$/, '');
     return v;
 }
@@ -122,6 +123,7 @@ function storage(key, value) {
 // ============================================================ API
 
 async function api(url, method = 'GET', body) {
+    const epoch = routerEpoch;
     const opts = { method, headers: {} };
     // Запрос адресован роутеру, открытому на странице: сервер не перепутает его с другим.
     if (state.settings?.active_router) opts.headers['X-Router'] = state.settings.active_router;
@@ -136,6 +138,9 @@ async function api(url, method = 'GET', body) {
         throw Object.assign(new Error(`${window.APP_NAME || 'Программа'}: сервер не отвечает — перезапустите приложение`), { code: 'offline' });
     }
     try { data = await res.json(); } catch { data = {}; }
+    if (url.startsWith('/api/router/') && epoch !== routerEpoch) {
+        throw new Error('Роутер изменился. Обновите данные.');
+    }
     if (!res.ok || data.success === false) {
         throw Object.assign(new Error(data.error || `Ошибка ${res.status}`), { code: data.code, status: res.status });
     }
@@ -234,6 +239,15 @@ function openModal({ title, body, foot = '', size = '', onMount, onClose }) {
         onClose?.();
     };
     const onKey = (e) => {
+        if (e.key === 'Tab' && root.lastElementChild === wrap) {
+            const focusable = $$('button, input, select, textarea, a[href], [tabindex]', wrap)
+                .filter((node) => !node.disabled && node.tabIndex >= 0 && node.getClientRects().length);
+            const first = focusable[0], last = focusable.at(-1);
+            if (!wrap.contains(document.activeElement) || document.activeElement === (e.shiftKey ? first : last)) {
+                e.preventDefault();
+                (e.shiftKey ? last : first)?.focus();
+            }
+        }
         if (e.key === 'Escape' && root.lastElementChild === wrap) {
             e.stopPropagation();
             close();
@@ -245,7 +259,11 @@ function openModal({ title, body, foot = '', size = '', onMount, onClose }) {
 
     const modal = { el: wrap, close };
     onMount?.(modal);
-    setTimeout(() => $('[autofocus]', wrap)?.focus(), 30);
+    setTimeout(() => {
+        if (wrap === root.lastElementChild && !wrap.contains(document.activeElement)) {
+            ($('[autofocus]', wrap) || $('[data-close]', wrap))?.focus();
+        }
+    }, 30);
     return modal;
 }
 
@@ -347,12 +365,12 @@ function ifaceTitle(id) {
     return i ? (i.description || i.id) : id;
 }
 
-function ifaceOptions(selected) {
-    const sel = selected || state.defaultInterface || state.interfaces.find((i) => i.tunnel)?.id || '';
-    const opt = (i) => `<option value="${esc(i.id)}" ${i.id === sel ? 'selected' : ''}>${i.up ? '● ' : '○ '}${esc(i.description || i.id)}${i.description ? ` — ${esc(i.id)}` : ''}</option>`;
+function ifaceOptions(selected, allowDefault = true) {
+    const sel = allowDefault ? selected || state.defaultInterface || state.interfaces.find((i) => i.tunnel)?.id || '' : selected;
+    const opt = (i) => `<option value="${esc(i.id)}" ${i.id === sel ? 'selected' : ''}>${i.up ? '● ' : '○ '}${esc(i.description || i.id)}${i.description && i.description !== i.id ? ` — ${esc(i.id)}` : ''}</option>`;
     const tunnels = state.interfaces.filter((i) => i.tunnel);
     // Локальные сегменты (Bridge — «Домашняя сеть» и т.п.) выходом в интернет не являются.
-    const others = state.interfaces.filter((i) => !i.tunnel && i.description && !/^bridge/i.test(i.type || i.id));
+    const others = state.interfaces.filter((i) => !i.tunnel && (i.description || !allowDefault) && !/^bridge/i.test(i.type || i.id));
     return (tunnels.length ? `<optgroup label="VPN и туннели">${tunnels.map(opt).join('')}</optgroup>` : '')
         + (others.length ? `<optgroup label="Другие подключения">${others.map(opt).join('')}</optgroup>` : '');
 }
@@ -370,7 +388,7 @@ function switchTab(name) {
     }
     if (name === 'sites' && !state.sites.length) loadSites();
     if (name === 'capture') loadCapture();
-    else clearTimeout(cap.timer);
+    else if (!cap.autoAdd) clearTimeout(cap.timer);
 }
 
 // ============================================================ роутер: подключение
@@ -434,12 +452,15 @@ async function loadOverview({ quiet = false } = {}) {
 /** Сбрасывает всё, что относится к прежнему роутеру: списки, маршруты, выбор и раскрытые строки. */
 function resetRouterState() {
     routerEpoch++;
+    closeMenu();
     Object.assign(state, {
         connected: false, overviewLoading: false, loadingGroups: false, error: '', system: null,
         interfaces: [], groups: [], defaultInterface: '',
         expanded: new Set(), fresh: new Map(), listOpen: new Set(), groupSelected: new Set(), ipSelected: new Set(),
     });
     invalidateIpRoutes();
+    cap.autoDone.clear();
+    cap.autoError = '';
     if (cap.autoAdd) {
         cap.autoAdd = false;
         toast('Автодобавление адресов выключено: выбран другой роутер', 'info');
@@ -647,12 +668,19 @@ function searchQuery() {
 
 /** Запись списка покрывает домен q, если q совпадает с ней или является её поддоменом. */
 function covers(entry, q) {
-    return q === entry || q.endsWith('.' + entry);
+    if (entry === q) return true;
+    if (isIp(q)) {
+        const network = cidrRange(entry), query = cidrRange(q);
+        return !!network && !!query && query.start >= network.start && query.end <= network.end;
+    }
+    return q.endsWith('.' + entry);
 }
 
 function renderGroups() {
     const box = $('#groups');
+    $('#view-dns').classList.toggle('needs-setup', !state.settings?.has_password);
     const q = searchQuery();
+    if (!state.groups.length) $('#dns-search-hint').textContent = '';
     renderStats();
     $$('[data-action="dns-view"]').forEach((b) => {
         b.classList.toggle('active', b.dataset.view === state.dnsView);
@@ -667,7 +695,7 @@ function renderGroups() {
                 <div class="big">${ICONS.router}</div>
                 <h2>${needSetup ? 'Подключите роутер Keenetic' : 'Роутер недоступен'}</h2>
                 <p>${needSetup
-                    ? 'Укажите адрес и пароль администратора — и управляйте списками доменов прямо отсюда: добавляйте сайты в один клик, без bat-файлов.'
+                    ? 'Введите адрес роутера и пароль администратора. После подключения здесь появятся ваши списки доменов.'
                     : esc(state.error || 'Проверьте адрес роутера и пароль.')}</p>
                 <button class="btn primary" data-action="settings">${needSetup ? 'Подключить' : 'Настройки подключения'}</button>
                 ${needSetup ? '' : `<button class="btn ghost" data-action="dns-reload">Повторить</button>`}
@@ -732,6 +760,12 @@ function renderDnsSelection(q) {
     toggle.innerHTML = anyOpen ? ICONS.collapseAll : ICONS.expandAll;
 }
 
+function dnsSelection(indices) {
+    const ids = new Set(indices.map(String));
+    return state.groups.flatMap((g) => g.routes.filter((r) => ids.has(String(r.index)))
+        .map((r) => ({...r, group: g.name})));
+}
+
 /** Включает или выключает правила выбранных списков одним запросом. */
 async function setGroupsEnabled(enabled) {
     const routes = selectedGroups().flatMap((g) => g.routes);
@@ -739,7 +773,7 @@ async function setGroupsEnabled(enabled) {
     const ids = routes.filter((r) => r.enabled !== enabled).map((r) => r.index);
     if (!ids.length) return toast(enabled ? 'Правила уже включены' : 'Правила уже выключены', 'info', { timeout: 2500 });
     try {
-        const res = await api('/api/router/dns-routes/toggle', 'POST', { indices: ids, enabled });
+        const res = await api('/api/router/dns-routes/toggle', 'POST', { indices: ids, enabled, expected_routes: dnsSelection(ids) });
         routes.forEach((r) => { if (ids.includes(r.index)) r.enabled = enabled; });
         renderGroups();
         toast(res.message, 'success', { timeout: 2500 });
@@ -902,9 +936,7 @@ function groupMenu(g) {
             <div class="group-menu">
                 ${g.routes.length ? `<button class="icon-btn sm plain" data-action="route-new" data-group="${esc(g.name)}" title="Добавить ещё правило">${ICONS.plus}</button>` : ''}
                 <button class="icon-btn sm plain" data-action="group-edit" data-group="${esc(g.name)}" title="Редактировать списком">${ICONS.edit}</button>
-                <button class="icon-btn sm plain" data-action="group-copy" data-group="${esc(g.name)}" title="Копировать все записи">${ICONS.copy}</button>
-                <button class="icon-btn sm plain" data-action="group-export" data-group="${esc(g.name)}" title="Скачать .txt">${ICONS.download}</button>
-                <button class="icon-btn sm plain danger" data-action="group-delete" data-group="${esc(g.name)}" title="Удалить список">${ICONS.trash}</button>
+                <button class="icon-btn sm plain" data-action="group-more" data-group="${esc(g.name)}" title="Ещё" aria-label="Ещё действия со списком ${esc(g.title)}" aria-haspopup="menu">${ICONS.more}</button>
             </div>`;
 }
 
@@ -992,11 +1024,13 @@ function renderSearchHint(q) {
     const covering = state.groups.filter((g) => g.entries.some((e) => covers(e, q)));
     const looksDomain = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(q) || isIp(q);
     if (covering.length) {
-        const g = covering[0];
-        const route = g.routes.find((r) => r.enabled);
-        const entry = g.entries.find((e) => covers(e, q));
-        hint.innerHTML = `✓ <b>${esc(q)}</b> входит в «${esc(g.title)}»${entry !== q ? ` (через <span class="mono">${esc(entry)}</span>)` : ''}`
-            + (route ? ` → идёт через <b>${esc(route.interface_title)}</b>` : ' — но у списка нет активного правила');
+        hint.innerHTML = covering.map((g) => {
+            const active = g.routes.filter((r) => r.enabled).map((r) => esc(r.interface_title || r.interface));
+            const entry = g.entries.includes(q) ? q : g.entries.find((e) => covers(e, q));
+            const via = entry === q ? '' : ` (через <span class="mono">${esc(entry)}</span>)`;
+            return `<div>✓ <b>${esc(q)}</b> входит в «${esc(g.title)}»${via} · ${
+                active.length ? `активно через <b>${active.join(', ')}</b>` : 'нет активного правила'}</div>`;
+        }).join('');
     } else if (looksDomain) {
         hint.innerHTML = `<b>${esc(q)}</b> не входит ни в один список · <button class="btn sm primary" data-action="search-add">${ICONS.plus} Добавить в список…</button>`;
     } else {
@@ -1051,13 +1085,28 @@ async function removeEntry(name, entry) {
 }
 
 function entriesPreview(textarea, out) {
+    let timer, revision = 0;
     const update = () => {
-        const items = textarea.value.split(/[\s,;]+/).filter(Boolean);
-        const valid = new Set(items.map(normalizeEntry).filter((e) => /^[a-z0-9_.-]+\.[a-z0-9-]{2,}$/.test(e) || isIp(e)));
-        const bad = items.length - [...items].filter((i) => valid.has(normalizeEntry(i))).length;
-        out.innerHTML = items.length
-            ? `<span class="good">${valid.size} ${plural(valid.size, 'запись', 'записи', 'записей')}</span>${bad ? ` · <span class="bad">${bad} не распознано</span>` : ''} · www. и https:// отбрасываются автоматически`
-            : 'Домены, URL, IPv4-адреса или подсети — по одному в строке или через пробел. Поддомены включаются автоматически.';
+        clearTimeout(timer);
+        const id = ++revision, text = textarea.value;
+        if (!text.trim()) {
+            out.textContent = 'Домены, URL, IPv4 или подсети. Разделяйте записи пробелом или переносом строки.';
+            return;
+        }
+        out.textContent = 'Проверяем записи…';
+        timer = setTimeout(async () => {
+            if (!out.isConnected) return;
+            try {
+                const { valid, invalid } = await api('/api/parse-entries', 'POST', { text });
+                if (id !== revision || !out.isConnected) return;
+                const count = valid.length;
+                out.innerHTML = `<span class="good">${count} ${plural(count, 'запись', 'записи', 'записей')}</span>`
+                    + (invalid.length ? ` · <span class="bad">Не распознано ${invalid.length} (${esc(invalid.slice(0, 3).join(', '))})</span>` : '')
+                    + ' · www. и https:// отбрасываются автоматически';
+            } catch (e) {
+                if (id === revision && out.isConnected) out.textContent = `Не удалось проверить записи. ${e.message}`;
+            }
+        }, 180);
     };
     textarea.addEventListener('input', update);
     update();
@@ -1112,6 +1161,7 @@ function openGroupCreate(prefill = '', suggestedTitle = '') {
 function openGroupEdit(name) {
     const g = findGroup(name);
     if (!g) return;
+    const original = { expected_entries: [...g.entries], expected_title: g.title };
     openModal({
         title: `Редактирование «${g.title}»`,
         body: `
@@ -1132,7 +1182,7 @@ function openGroupEdit(name) {
                 await withButton($('.modal-foot .primary', el), async () => {
                     try {
                         const data = await api(`/api/router/groups/${encodeURIComponent(name)}`, 'PUT', {
-                            title: f.title.value.trim(),
+                            ...original, title: f.title.value.trim(),
                             entries: f.entries.value.split(/[\s,;]+/).filter(Boolean),
                         });
                         applyGroup(data.group);
@@ -1649,30 +1699,65 @@ function handleImportFile(fileName, text) {
     try { data = JSON.parse(text); } catch { /* не JSON - разбираем как список адресов */ }
     if (data) {
         if (data.format !== 1 || !Array.isArray(data.groups)) return toast('Это не файл экспорта RouteDeck', 'error');
-        return openImport(data, fileName);
+        if (data.groups.some((g) => !g?.title || !Array.isArray(g.entries))
+            || !Array.isArray(data.interfaces ?? []) || !Array.isArray(data.ip_routes ?? [])) {
+            return toast('Повреждён файл экспорта RouteDeck', 'error');
+        }
+        try {
+            // В копиях 2.5.x полные параметры доступны только в дополнительном снимке.
+            if (Array.isArray(data.ip_routes_snapshot)) {
+                data.ip_routes = data.ip_routes_snapshot.filter((r) => r.destination !== '0.0.0.0/0');
+            }
+            return openImport(data, fileName);
+        } catch { return toast('Не удалось прочитать списки и маршруты из файла', 'error'); }
     }
-    const ips = parseRouteText(text);
-    const domains = [...new Set(text.split(/[\s,;]+/).map(normalizeEntry)
-        .filter((d) => /^[a-z0-9_.-]+\.[a-z0-9-]{2,}$/.test(d) && !isIp(d)))];
+    if (/\.json$/i.test(fileName)) return toast('Не удалось прочитать файл JSON', 'error');
+    return importTextFile(fileName, text).catch((err) => toast(err.message, 'error'));
+}
+
+async function importTextFile(fileName, text) {
+    const epoch = routerEpoch;
+    const ips = parseRouteText(text).filter((v) => cidrRange(v));
+    const plain = text.split(/\r?\n/).filter((line) => !/^\s*(?:@?echo\b|rem\b|::|#|route\s+add\b)/i.test(line));
+    const { valid, invalid } = await api('/api/parse-entries', 'POST', {text: plain.join('\n')});
+    if (epoch !== routerEpoch) return;
+    const domains = valid.filter((d) => !isIp(d) && !d.includes(':'));
+    if (invalid.length) toast(`Не распознано записей: ${invalid.length}. Проверьте ${invalid.slice(0, 3).join(', ')}`, 'info');
     const stem = fileName.replace(/\.[^.]+$/, '').replace(/[-_]?ipv4$/i, '');
+    if (ips.length && domains.length) {
+        return openModal({
+            title: 'В файле есть домены и IP',
+            body: `<p>Выберите, что добавить сейчас. Для второй части откройте файл ещё раз.</p>`,
+            foot: `<button class="btn ghost" data-close>Отмена</button>
+                <button class="btn ghost" data-dom>Домены (${domains.length})</button>
+                <button class="btn primary" data-ip>IP (${ips.length})</button>`,
+            onMount: ({el, close}) => {
+                $('[data-dom]', el).onclick = () => { close(); openPickGroup(domains, `Домены из ${fileName}`); };
+                $('[data-ip]', el).onclick = () => { close(); openIpCreate(ips.join('\n'), null, stem); };
+            },
+        });
+    }
     if (ips.length) return openIpCreate(ips.join('\n'), null, stem);
     if (domains.length) return openPickGroup(domains, `Домены из ${fileName}`);
     toast('В файле не найдено ни IP-адресов, ни доменов', 'error');
 }
 
 function guessInterface(src) {
-    const title = (src.title || '').toLowerCase();
-    return state.interfaces.find((i) => (i.description || '').toLowerCase() === title)?.id
-        || state.interfaces.find((i) => i.id === src.id && i.tunnel)?.id
-        || state.defaultInterface
-        || state.interfaces.find((i) => i.tunnel)?.id
-        || '';
+    if (state.interfaces.some((i) => i.id === src.id)) return src.id;
+    const title = (src.title || '').trim().toLowerCase();
+    const matches = state.interfaces.filter((i) => title && i.description?.trim().toLowerCase() === title);
+    return matches.length === 1 ? matches[0].id : '';
 }
 
 function openImport(data, fileName) {
     const entries = data.groups.reduce((n, g) => n + (g.entries?.length || 0), 0);
     const when = data.exported_at ? new Date(data.exported_at).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' }) : '';
-    const ifaces = data.interfaces || [];
+    const ifaces = [...(data.interfaces || [])];
+    for (const row of [...(data.ip_routes || []), ...data.groups.flatMap((g) => g.routes || [])]) {
+        if (row.interface && !ifaces.some((i) => i.id === row.interface)) {
+            ifaces.push({id: row.interface, title: row.interface});
+        }
+    }
     const ipg = ipGroups(data.ip_routes || []);
 
     openModal({
@@ -1684,19 +1769,20 @@ function openImport(data, fileName) {
                 ${data.groups.length} ${plural(data.groups.length, 'список', 'списка', 'списков')} (${entries} записей) ·
                 ${data.ip_routes?.length || 0} IP-маршрутов</div></div>
             <form id="import-form">
-                <p class="import-how muted">Добавляется только то, чего на роутере ещё нет. Записи и IP, которые уже есть, пропускаются, а описания IP-маршрутов обновляются по файлу. Ничего не удаляется.</p>
                 <div class="modes">
-                    <label class="danger"><input type="checkbox" name="clear"><div><b>Сначала очистить роутер</b>
-                        <small>Все списки, правила и статические маршруты роутера удаляются, затем загружается файл. Нужно для отката к резервной копии. Маршрут по умолчанию не трогается.</small></div></label>
+                    <label><input type="radio" name="mode" value="merge" checked><div><b>Дополнить</b>
+                        <small>Добавить новые записи и обновить описания IP. Существующие маршруты сохранятся.</small></div></label>
+                    <label class="danger"><input type="radio" name="mode" value="replace_all"><div><b>Заменить разделы целиком</b>
+                        <small>Выберите все группы нужного раздела. После проверки новых записей программа удалит из него лишние. Неотмеченные разделы и маршрут по умолчанию сохранятся.</small></div></label>
                 </div>
 
                 ${ifaces.length ? `<h3>Подключения</h3>
                 <p class="muted" style="margin:0 0 10px">Через какое подключение этого роутера направлять трафик вместо исходного?</p>
                 ${ifaces.map((i) => `
                     <div class="map-row">
-                        <div class="src"><b>${esc(i.title)}</b><small>${esc(i.id)}</small></div>
+                        <div class="src"><b>${esc(i.title || i.id)}</b>${i.title && i.title !== i.id ? `<small>${esc(i.id)}</small>` : ''}</div>
                         <span class="arrow">${ICONS.arrow}</span>
-                        <select data-src="${esc(i.id)}"><option value="">— не создавать правила —</option>${ifaceOptions(guessInterface(i))}</select>
+                        <select data-src="${esc(i.id)}"><option value="">— не создавать правила —</option>${ifaceOptions(guessInterface(i), false)}</select>
                     </div>`).join('')}` : ''}
 
                 <div class="move-cols">
@@ -1716,7 +1802,7 @@ function openImport(data, fileName) {
                 <div class="summary" id="imp-summary">Подсчёт изменений…</div>
             </form>`,
         foot: `<button class="btn ghost" data-close>Отмена</button>
-               <button class="btn primary" type="submit" form="import-form">Импортировать</button>`,
+               <button class="btn primary" type="submit" form="import-form" disabled>Импортировать</button>`,
         onMount: ({ el, close }) => {
             const f = $('form', el);
             bindCheckAll(f);
@@ -1724,7 +1810,7 @@ function openImport(data, fileName) {
                 const ipComments = $$('input[name=ipc]:checked', f).map((c) => c.value);
                 return {
                     data,
-                    mode: f.clear.checked ? 'replace_all' : 'merge',
+                    mode: f.elements.mode.value,
                     interface_map: Object.fromEntries($$('select[data-src]', f).map((s) => [s.dataset.src, s.value])),
                     groups: $$('input[name=group]:checked', f).map((c) => c.value),
                     include_ip: ipComments.length > 0,
@@ -1732,39 +1818,63 @@ function openImport(data, fileName) {
                 };
             };
 
-            let timer, seq = 0;
+            const submit = $('button[form=import-form]', el);
+            const box = $('#imp-summary', el);
+            const epoch = routerEpoch;
+            let timer, seq = 0, ready = null, busy = false;
             const preview = () => {
+                const my = ++seq;
                 clearTimeout(timer);
+                ready = null;
+                submit.disabled = true;
+                const p = payload();
+                submit.textContent = p.mode === 'replace_all' ? 'Проверить замену' : 'Импортировать';
+                if (!p.groups.length && !p.include_ip) {
+                    box.textContent = 'Выберите DNS-списки или IP-группы.';
+                    return;
+                }
+                box.textContent = 'Подсчёт изменений…';
                 timer = setTimeout(async () => {
-                    const my = ++seq;
-                    const box = $('#imp-summary', el);
+                    if (!el.isConnected || epoch !== routerEpoch) return;
                     try {
-                        const res = await api('/api/router/import/preview', 'POST', payload());
-                        if (my === seq) box.innerHTML = renderImportSummary(res.summary, true);
+                        const res = await api('/api/router/import/preview', 'POST', p);
+                        if (my !== seq) return;
+                        box.innerHTML = renderImportSummary(res.summary, true);
+                        if (res.commands && res.preview_id) {
+                            ready = {p, res};
+                            submit.disabled = false;
+                        }
                     } catch (err) {
                         if (my === seq) box.innerHTML = `<span class="minus">${esc(err.message)}</span>`;
                     }
-                }, 250);
+                }, 180);
             };
             f.addEventListener('change', preview);
             preview();
 
             f.onsubmit = async (e) => {
                 e.preventDefault();
-                const p = payload();
+                if (busy || !ready || epoch !== routerEpoch) return;
+                const current = ready;
+                const {p, res: plan} = current;
+                if (JSON.stringify(payload()) !== JSON.stringify(p)) return preview();
                 if (p.mode === 'replace_all' && !await confirmDialog(
-                    'Все текущие списки доменов, правила и статические маршруты этого роутера будут <b>удалены</b> и заменены данными из файла.<br><br>Перед импортом программа сохранит резервную копию.',
-                    { title: 'Очистить роутер перед импортом?', ok: 'Очистить и импортировать' })) return;
-                await withButton($('.modal-foot .primary', el), async () => {
+                    `На роутере <b>«${esc(routerName())}»</b> изменятся выбранные разделы. Перед записью программа сохранит резервную копию.
+                    ${renderImportSummary(plan.summary, true)}`,
+                    { title: 'Заменить настройки?', ok: 'Применить замену' })) return;
+                if (busy || current !== ready || epoch !== routerEpoch || !el.isConnected) return;
+                busy = true;
+                f.inert = true;
+                await withButton(submit, async () => {
                     try {
-                        const res = await api('/api/router/import', 'POST', p);
+                        const res = await api('/api/router/import', 'POST', {...p, preview_id: plan.preview_id});
                         close();
                         openModal({
                             title: 'Импорт выполнен',
                             size: 'sm',
                             body: `${renderImportSummary(res.summary, false)}
                                    <p class="muted" style="margin-top:14px">Резервная копия прежней конфигурации:<br><span class="mono">${esc(res.backup)}</span><br>
-                                   Чтобы откатиться, импортируйте этот файл с отметкой «Сначала очистить роутер».</p>`,
+                                   Для восстановления откройте копию и проверьте план замены нужных разделов.</p>`,
                             foot: '<button class="btn primary" data-close autofocus>Готово</button>',
                         });
                         invalidateIpRoutes();
@@ -1773,6 +1883,9 @@ function openImport(data, fileName) {
                         toast(err.message, 'error');
                     }
                 });
+                busy = false;
+                f.inert = false;
+                if (el.isConnected) preview();
             };
         },
     });
@@ -1787,7 +1900,7 @@ function renderImportSummary(s, future) {
     if (s.entries_added) items.push(`<span class="plus">+${n(s.entries_added, 'запись', 'записи', 'записей')}</span>`);
     if (s.rules_added || s.rules_removed) items.push(`Правила: <span class="plus">+${s.rules_added}</span>${s.rules_removed ? ` / <span class="minus">−${s.rules_removed}</span>` : ''}`);
     if (s.ip_added || s.ip_removed) items.push(`IP-маршруты: <span class="plus">+${s.ip_added}</span>${s.ip_removed ? ` / <span class="minus">−${s.ip_removed}</span>` : ''}`);
-    if (s.ip_updated) items.push(`Описание ${future ? 'будет обновлено' : 'обновлено'} у ${n(s.ip_updated, 'IP-маршрута', 'IP-маршрутов', 'IP-маршрутов')}`);
+    if (s.ip_updated) items.push(`Параметры ${future ? 'будут обновлены' : 'обновлены'} у ${n(s.ip_updated, 'IP-маршрута', 'IP-маршрутов', 'IP-маршрутов')}`);
     if (s.entries_existing || s.ip_existing) items.push(`<span class="muted">Уже на роутере, ${future ? 'будут пропущены' : 'пропущены'}: ${[s.entries_existing ? n(s.entries_existing, 'запись', 'записи', 'записей') : '', s.ip_existing ? `${s.ip_existing} IP` : ''].filter(Boolean).join(' и ')}</span>`);
     if (s.skipped_entries) items.push(`<span class="warn">Пропущено некорректных записей: ${s.skipped_entries}</span>`);
     (s.warnings || []).forEach((w) => items.push(`<span class="warn">${esc(w)}</span>`));
@@ -1855,9 +1968,10 @@ function loadIpRoutes() {
         try {
             const data = await api('/api/router/ip-routes');
             if (revision !== ipLoadRevision || !state.connected) return false;
-            const alive = new Set(data.routes.map((r) => r.index));
+            const before = new Map((state.ipRoutes || []).map((r) => [r.index, r]));
             state.ipRoutes = data.routes;
-            state.ipSelected = new Set([...state.ipSelected].filter((i) => alive.has(i)));
+            state.ipSelected = new Set(data.routes.filter((r) => state.ipSelected.has(r.index)
+                && JSON.stringify(r) === JSON.stringify(before.get(r.index))).map((r) => r.index));
             return true;
         } catch (e) {
             if (revision === ipLoadRevision && state.connected) {
@@ -1935,7 +2049,7 @@ function renderIpRoutes() {
         return;
     }
 
-    const dups = ipDuplicates(all);
+    const dups = cachedIpDuplicates(all);
     renderIpDupsButton(all, dups);
     const groups = ipShownGroups(all, q);
 
@@ -1958,7 +2072,7 @@ function renderIpRoutes() {
     renderHtml(box, groups.map((g) => {
         const key = g.comment;
         const isCollapsed = collapsed.has(ckey(key)) && !q;
-        const sel = g.routes.filter((r) => state.ipSelected.has(r.index)).length;
+        const sel = g.shown.filter((r) => state.ipSelected.has(r.index)).length;
         const ifaces = [...new Set(g.routes.map((r) => r.interface_title))];
         const off = g.routes.filter((r) => !r.enabled).length;
         const extra = g.routes.filter((r) => dups.get(r.index)?.removable).length;
@@ -1966,16 +2080,17 @@ function renderIpRoutes() {
         return `
         <section class="ipg card${isCollapsed ? ' collapsed' : ''}${off === g.routes.length ? ' all-off' : ''}" data-comment="${esc(key)}" data-render-key="ip-group:${esc(ckey(key))}">
             <header class="ipg-head">
-                <input type="checkbox" class="tri" data-action="ipg-select" data-comment="${esc(key)}" ${sel && sel === g.routes.length ? 'checked' : ''} ${sel && sel < g.routes.length ? 'data-partial="1"' : ''} title="Выбрать всю группу">
+                <input type="checkbox" class="tri" data-action="ipg-select" data-comment="${esc(key)}" ${sel && sel === g.shown.length ? 'checked' : ''} ${sel && sel < g.shown.length ? 'data-partial="1"' : ''} title="Выбрать показанные маршруты" aria-label="Выбрать показанные маршруты группы ${esc(g.title)}">
                 <label class="switch${off && off < g.routes.length ? ' partial' : ''}" title="${off === g.routes.length ? 'Включить всю группу' : 'Выключить всю группу'}${off && off < g.routes.length ? ` (сейчас выключено ${off} из ${g.routes.length})` : ''}">
-                    <input type="checkbox" data-action="ipg-enable" data-comment="${esc(key)}" ${off < g.routes.length ? 'checked' : ''}><span></span></label>
+                    <input type="checkbox" data-action="ipg-enable" aria-label="Включить группу ${esc(g.title)}" data-comment="${esc(key)}" ${off < g.routes.length ? 'checked' : ''}><span></span></label>
                 <button class="ipg-toggle" data-action="ipg-toggle" data-comment="${esc(key)}">
                     <svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
                     <b class="${g.comment ? '' : 'muted'}">${esc(g.title)}</b>
-                    <span class="badge">${g.routes.length}</span>
+                    <span class="badge">${g.shown.length < g.routes.length ? `Видно ${g.shown.length} из ${g.routes.length}` : g.routes.length}</span>
                     <span class="muted ipg-meta">${esc(ifaces.join(', '))}${off ? ` · выключено ${off}` : ''}${conflicts ? ` · <span class="warn-text">повторов: ${conflicts}</span>` : ''}</span>
                 </button>
-                ${extra ? `<button class="link-btn ipg-clean" data-action="ipg-clean" data-comment="${esc(key)}" title="Маршруты, которые повторяют другие маршруты с тем же подключением">убрать лишние: ${extra}</button>` : ''}
+                ${g.shown.length < g.routes.length ? `<button class="link-btn" data-action="ipg-select-all" data-comment="${esc(key)}">Выбрать всю группу</button>` : ''}
+                ${extra && g.shown.length === g.routes.length ? `<button class="link-btn ipg-clean" data-action="ipg-clean" data-comment="${esc(key)}" title="Маршруты, которые повторяют другие маршруты с тем же подключением">убрать лишние: ${extra}</button>` : ''}
                 <div class="ipg-actions">
                     <button class="icon-btn sm plain ipg-add" data-action="ipg-add" data-comment="${esc(key)}" title="Добавить IP в эту группу" aria-label="Добавить IP в группу ${esc(g.title)}">${ICONS.plus}</button>
                     <button class="icon-btn sm plain" data-action="ipg-rename" data-comment="${esc(key)}" title="${g.comment ? 'Переименовать группу' : 'Задать описание'}">${ICONS.edit}</button>
@@ -1990,8 +2105,8 @@ function renderIpRoutes() {
                     const note = dups.get(r.index);
                     return `
                 <div class="ip-row${state.ipSelected.has(r.index) ? ' selected' : ''}${r.enabled ? '' : ' off'}${note ? ` dup-${note.kind}` : ''}" data-ip="${esc(r.index)}" data-render-key="ip-route:${esc(r.index)}">
-                    <input type="checkbox" data-action="ip-select" data-index="${esc(r.index)}" ${state.ipSelected.has(r.index) ? 'checked' : ''}>
-                    <label class="switch" title="${r.enabled ? 'Выключить' : 'Включить'}"><input type="checkbox" data-action="ip-toggle" data-index="${esc(r.index)}" ${r.enabled ? 'checked' : ''}><span></span></label>
+                    <input type="checkbox" data-action="ip-select" aria-label="Выбрать ${esc(r.destination)}" data-index="${esc(r.index)}" ${state.ipSelected.has(r.index) ? 'checked' : ''}>
+                    <label class="switch" title="${r.enabled ? 'Выключить' : 'Включить'}"><input type="checkbox" data-action="ip-toggle" aria-label="Включить ${esc(r.destination)}" data-index="${esc(r.index)}" ${r.enabled ? 'checked' : ''}><span></span></label>
                     <span class="mono ip-dest"${note ? ` title="${esc(`${r.destination} — ${note.text}`)}"` : ''}>${note ? `<i class="ip-dup-mark ${note.kind}" aria-label="${note.label}"></i>` : ''}${esc(r.destination)}</span>
                     <span class="ip-iface">${esc(r.interface_title || r.gateway)}</span>
                     <span class="tags">${r.auto ? '<span class="tag">авто</span>' : ''}${r.reject ? '<span class="tag warn">эксклюзивный</span>' : ''}</span>
@@ -2015,7 +2130,7 @@ async function setIpEnabled(indices, enabled) {
         return renderIpRoutes();
     }
     try {
-        const res = await api('/api/router/ip-routes/toggle', 'POST', { indices: ids, enabled });
+        const res = await api('/api/router/ip-routes/toggle', 'POST', { ...ipSelection(ids), enabled });
         invalidateIpRoutes({keepData: true});
         if (state.ipRoutes) state.ipRoutes.forEach((r) => { if (ids.includes(r.index)) r.enabled = enabled; });
         else await loadIpRoutes();
@@ -2062,7 +2177,7 @@ function openIpMerge() {
                 if (f.pick.value === 'new' && !comment) return toast('Укажите описание группы', 'error');
                 await withButton($('.modal-foot .primary', el), async () => {
                     try {
-                        const res = await api('/api/router/ip-routes/comment', 'POST', { indices: routes.map((r) => r.index), comment });
+                        const res = await api('/api/router/ip-routes/comment', 'POST', { ...ipSelection(routes.map((r) => r.index), routes), comment });
                         toast(`Группы объединены в «${comment || 'Без описания'}» · ${res.message}`, 'success');
                         state.ipSelected.clear();
                         close();
@@ -2078,6 +2193,7 @@ function openIpMerge() {
 }
 
 async function setIpComment(indices, current = '') {
+    const epoch = routerEpoch, selection = ipSelection(indices);
     const comment = await promptDialog({
         title: 'Описание маршрутов',
         label: `Чьи это адреса? (${indices.length} ${plural(indices.length, 'маршрут', 'маршрута', 'маршрутов')})`,
@@ -2085,8 +2201,8 @@ async function setIpComment(indices, current = '') {
         ok: 'Сохранить',
         allowEmpty: true,
     });
-    if (comment === null) return;
-    await task('Сохранение описания…', () => api('/api/router/ip-routes/comment', 'POST', { indices, comment }));
+    if (comment === null || epoch !== routerEpoch) return;
+    await task('Сохранение описания…', () => api('/api/router/ip-routes/comment', 'POST', { ...selection, comment }));
     invalidateIpRoutes();
     await loadIpRoutes();
 }
@@ -2202,10 +2318,18 @@ function openIpCreate(prefill = '', siteIds = null, comment = '', preset = {}) {
 /** Достаёт адреса из текста: CIDR, одиночные IP и строки «route add X mask M». */
 function parseRouteText(text) {
     const out = [];
-    const maskToPrefix = (m) => m.split('.').reduce((n, o) => n + (+o).toString(2).split('1').length - 1, 0);
+    const maskToPrefix = (m) => {
+        if (!isIpv4(m)) return null;
+        const bits = m.split('.').map((part) => (+part).toString(2).padStart(8, '0')).join('');
+        return /^1*0*$/.test(bits) ? bits.replace(/0+$/, '').length : null;
+    };
     for (const line of text.split(/\n/)) {
         const m = line.match(/route\s+add\s+(\d+\.\d+\.\d+\.\d+)\s+mask\s+(\d+\.\d+\.\d+\.\d+)/i);
-        if (m) { out.push(`${m[1]}/${maskToPrefix(m[2])}`); continue; }
+        if (m) {
+            const prefix = maskToPrefix(m[2]);
+            if (prefix !== null) out.push(`${m[1]}/${prefix}`);
+            continue;
+        }
         for (const token of line.split(/[\s,;]+/)) if (isIp(token)) out.push(token);
     }
     return [...new Set(out)];
@@ -2225,8 +2349,22 @@ function cidrRange(value) {
     return { start, end: start + size - 1, bits, cidr: `${intToIp(start)}/${bits}` };
 }
 
-/** Подключение маршрута: маршруты с одинаковым подключением ведут трафик одинаково. */
-const routeVia = (r) => `${r.interface || ''}|${r.gateway || ''}`;
+// Даже при одном шлюзе приоритет, состояние и флаги могут менять поведение маршрута.
+const routeVia = (r) => JSON.stringify([r.interface || '', r.gateway || '', r.metric ?? null, !!r.reject, !!r.auto, !!r.enabled]);
+let duplicateCache = {};
+function cachedIpDuplicates(routes) {
+    // Переключатель меняет enabled у существующего объекта без замены массива.
+    const key = JSON.stringify(routes);
+    if (duplicateCache.key !== key) duplicateCache = { key, notes: ipDuplicates(routes) };
+    return duplicateCache.notes;
+}
+
+function ipSelection(indices, rows = state.ipRoutes || [], checkAll = false) {
+    const ids = new Set(indices);
+    const expected_routes = rows.filter((r) => ids.has(r.index)).map((r) => ({ ...r }));
+    return { indices, expected_routes, ...(checkAll ? { expected_table: rows.map((r) => ({ ...r })) } : {}) };
+}
+
 const routeGroupTitle = (r) => `«${r.comment || 'Без описания'}»`;
 const routeIfaceTitle = (r) => r.interface_title || r.interface || r.gateway || 'без интерфейса';
 
@@ -2236,7 +2374,7 @@ const routeIfaceTitle = (r) => r.interface_title || r.interface || r.gateway || 
  *  - covered: адрес входит в более широкую подсеть с тем же подключением;
  *  - conflict: тот же адрес направлен через разные подключения — роутер выберет
  *    один маршрут, а какой нужен, решает пользователь.
- * same и covered удаляются без изменения маршрутизации (removable).
+ * В диалоге заранее отмечаем только same. Для covered нужно явное подтверждение.
  */
 function ipDuplicates(routes = state.ipRoutes || []) {
     const notes = new Map();
@@ -2249,10 +2387,15 @@ function ipDuplicates(routes = state.ipRoutes || []) {
     const items = routes.map((r) => ({ r, range: cidrRange(r.destination) })).filter((x) => x.range && x.range.bits > 0);
 
     const byDest = new Map();
+    const prefixes = new Set();
+    // Число без потери точности кодирует пару (длина префикса, начало сети).
+    const netKey = (start, bits) => bits * 2 ** 32 + start;
     for (const x of items) {
-        const list = byDest.get(x.range.cidr) || [];
+        const key = netKey(x.range.start, x.range.bits);
+        prefixes.add(x.range.bits);
+        const list = byDest.get(key) || [];
         list.push(x);
-        byDest.set(x.range.cidr, list);
+        byDest.set(key, list);
     }
     for (const same of byDest.values()) {
         same.sort((a, b) => better(a.r, b.r));
@@ -2269,7 +2412,7 @@ function ipDuplicates(routes = state.ipRoutes || []) {
             for (const x of vias) {
                 const others = vias.filter((o) => o !== x).map((o) => `${routeIfaceTitle(o.r)} (${routeGroupTitle(o.r)})`);
                 notes.set(x.r.index, { kind: 'conflict', label: 'повтор', removable: false, peers: vias.map((o) => o.r.index),
-                    text: `тот же адрес направлен и через ${others.join(', ')} — оставьте один маршрут` });
+                    text: `тот же адрес с другими параметрами в ${others.join(', ')}` });
             }
         }
     }
@@ -2280,13 +2423,15 @@ function ipDuplicates(routes = state.ipRoutes || []) {
     for (const x of items) {
         if (notes.has(x.r.index)) continue;
         for (let bits = x.range.bits - 1; bits > 0; bits--) {
-            const around = (byDest.get(cidrRange(`${intToIp(x.range.start)}/${bits}`).cidr) || [])
+            if (!prefixes.has(bits)) continue;
+            const size = 2 ** (32 - bits);
+            const around = (byDest.get(netKey(Math.floor(x.range.start / size) * size, bits)) || [])
                 .filter((o) => o.r.enabled || !x.r.enabled);
             if (!around.length) continue;
             const wide = around[0];
             if (around.every((o) => routeVia(o.r) === routeVia(x.r))) {
-                notes.set(x.r.index, { kind: 'covered', label: 'лишний', removable: true, by: wide.r.index,
-                    text: `лишний: уже покрывается ${wide.r.destination} в группе ${routeGroupTitle(wide.r)}` });
+                notes.set(x.r.index, { kind: 'covered', label: 'в подсети', removable: true, by: wide.r.index,
+                    text: `входит в ${wide.r.destination} в группе ${routeGroupTitle(wide.r)}` });
             }
             break;
         }
@@ -2294,15 +2439,15 @@ function ipDuplicates(routes = state.ipRoutes || []) {
     return notes;
 }
 
-/** Наборы маршрутов с одним адресом через разные подключения: [{cidr, routes, keep}]. */
+/** Наборы маршрутов с одним адресом через разные подключения: [{cidr, routes}]. */
 function ipConflicts(routes = state.ipRoutes || [], notes = ipDuplicates(routes)) {
     const byIndex = new Map(routes.map((r) => [r.index, r]));
     const sets = new Map();
     for (const r of routes) {
         const note = notes.get(r.index);
-        // peers упорядочены от лучшего маршрута: его и предлагаем оставить.
+        // Все маршруты с одинаковым назначением входят в один набор.
         if (note?.kind === 'conflict' && !sets.has(note.peers[0])) {
-            sets.set(note.peers[0], { cidr: cidrRange(r.destination).cidr, routes: note.peers.map((i) => byIndex.get(i)), keep: note.peers[0] });
+            sets.set(note.peers[0], { cidr: cidrRange(r.destination).cidr, routes: note.peers.map((i) => byIndex.get(i)) });
         }
     }
     return [...sets.values()].sort((a, b) => cidrRange(a.cidr).start - cidrRange(b.cidr).start || cidrRange(a.cidr).bits - cidrRange(b.cidr).bits);
@@ -2339,13 +2484,16 @@ function renderIpDupsButton(routes, notes) {
 
 /** Удаление повторов: конфликты разрешаются выбором, лишние маршруты удаляются целиком. */
 function openIpDuplicates() {
-    const routes = state.ipRoutes || [];
+    const epoch = routerEpoch;
+    const routes = (state.ipRoutes || []).map((r) => ({ ...r }));
     const notes = ipDuplicates(routes);
     const conflicts = ipConflicts(routes, notes);
     const extra = routes.filter((r) => notes.get(r.index)?.removable);
     if (!conflicts.length && !extra.length) return toast('Повторяющихся IP-маршрутов нет', 'success', { timeout: 2500 });
     const byIndex = new Map(routes.map((r) => [r.index, r]));
-    const routeLine = (r) => `${esc(routeGroupTitle(r))} · ${esc(routeIfaceTitle(r))}${r.enabled ? '' : ' · <span class="warn-text">выключен</span>'}`;
+    const routeLine = (r) => [routeGroupTitle(r), routeIfaceTitle(r), r.gateway && `шлюз ${r.gateway}`,
+        `метрика ${r.metric ?? 'по умолчанию'}`, r.auto && 'авто', r.reject && 'эксклюзивный',
+        !r.enabled && 'выключен'].filter(Boolean).map(esc).join(' · ');
     openModal({
         title: 'Повторяющиеся IP-маршруты',
         size: 'lg',
@@ -2353,23 +2501,23 @@ function openIpDuplicates() {
             <form id="ip-dups-form" class="ip-dups">
                 <p class="muted">Один и тот же адрес может попасть на роутер несколько раз — из разных групп, импорта или анализа программ. Отметьте, что удалить: остальные маршруты не изменятся.</p>
                 ${conflicts.length ? `
-                <h3>Один адрес — разные подключения <span class="badge">${conflicts.length}</span></h3>
-                <p class="muted small">Роутер использует только один из таких маршрутов. Выберите, какой оставить.</p>
+                <h3>Один адрес с разными параметрами <span class="badge">${conflicts.length}</span></h3>
+                <p class="muted small">Эти маршруты могут понадобиться для разных условий. Если хотите удалить часть из них, выберите один, который нужно оставить.</p>
                 <div class="ip-dups-sets">${conflicts.map((set, i) => `
                     <fieldset class="ip-dup-set">
                         <legend class="mono">${esc(set.cidr)}</legend>
                         <div class="modes compact">
-                            ${set.routes.map((r) => `<label><input type="radio" name="c${i}" value="${esc(r.index)}" ${r.index === set.keep ? 'checked' : ''}><div><b>Оставить через ${esc(routeIfaceTitle(r))}</b><small>${routeLine(r)}</small></div></label>`).join('')}
-                            <label><input type="radio" name="c${i}" value=""><div><b>Оставить все</b><small>Ничего не удалять</small></div></label>
+                            ${set.routes.map((r) => `<label><input type="radio" name="c${i}" value="${esc(r.index)}"><div><b>Оставить через ${esc(routeIfaceTitle(r))}</b><small>${routeLine(r)}</small></div></label>`).join('')}
+                            <label><input type="radio" name="c${i}" value="" checked><div><b>Оставить все</b><small>Ничего не удалять</small></div></label>
                         </div>
                     </fieldset>`).join('')}
                 </div>` : ''}
                 ${extra.length ? `
                 <h3>Лишние маршруты <span class="badge">${extra.length}</span></h3>
-                <p class="muted small">Такой же адрес или подсеть с тем же подключением уже есть — после удаления трафик пойдёт так же.</p>
+                <p class="muted small">Отмечены только точные повторы. Адрес внутри подсети можно выбрать вручную.</p>
                 <div class="checks scroll ip-dups-extra">${extra.map((r) => {
                     const by = byIndex.get(notes.get(r.index).by);
-                    return `<label><input type="checkbox" name="x" value="${esc(r.index)}" checked>
+                    return `<label><input type="checkbox" name="x" value="${esc(r.index)}" ${notes.get(r.index).kind === 'same' ? 'checked' : ''}>
                         <span><span class="mono">${esc(r.destination)}</span> <small class="muted">${routeLine(r)}</small></span>
                         <span class="count">${notes.get(r.index).kind === 'same' ? 'повтор' : `в ${esc(by?.destination || '')}`}</span></label>`;
                 }).join('')}</div>` : ''}
@@ -2406,7 +2554,8 @@ function openIpDuplicates() {
                 if (!ids.length) return;
                 await withButton(submit, async () => {
                     try {
-                        await api('/api/router/ip-routes/delete', 'POST', { indices: ids });
+                        if (epoch !== routerEpoch) return close();
+                        await api('/api/router/ip-routes/delete', 'POST', ipSelection(ids, routes, true));
                         toast(`Удалено повторов: ${ids.length}`, 'success');
                         ids.forEach((i) => state.ipSelected.delete(i));
                         close();
@@ -2421,13 +2570,19 @@ function openIpDuplicates() {
     });
 }
 
-/** Лишние маршруты группы удаляются без вопросов о выборе: трафик пойдёт так же. */
+/** Перед очисткой группы проверяем также маршруты, которые остаются. */
 async function cleanIpGroup(comment) {
+    const epoch = routerEpoch;
     const notes = ipDuplicates();
-    const ids = ipGroupRoutes(comment).filter((r) => notes.get(r.index)?.removable).map((r) => r.index);
-    if (!ids.length) return;
-    if (!await confirmDialog(`Удалить из группы «${esc(comment || 'Без описания')}» ${ids.length} ${plural(ids.length, 'лишний маршрут', 'лишних маршрута', 'лишних маршрутов')}? Такие же адреса или подсети с тем же подключением уже есть — работа сайтов не изменится.`, { ok: 'Удалить', danger: false })) return;
-    await task('Удаление лишних маршрутов…', () => api('/api/router/ip-routes/delete', 'POST', { indices: ids })).catch(() => {});
+    const rows = ipGroupRoutes(comment).filter((r) => notes.get(r.index)?.removable);
+    if (!rows.length) return;
+    const ids = rows.map((r) => r.index);
+    const payload = ipSelection(ids, state.ipRoutes, true);
+    const list = rows.map((r) => `<span>${esc(r.destination)} · ${esc(notes.get(r.index).text)}</span>`).join('');
+    if (!await confirmDialog(`Удалить из группы «${esc(comment || 'Без описания')}» выбранные маршруты?<span class="confirm-list">${list}</span>`,
+        { ok: `Удалить ${ids.length}` }) || epoch !== routerEpoch) return;
+    await task('Удаление лишних маршрутов…', () => api('/api/router/ip-routes/delete', 'POST', payload)).catch(() => {});
+    if (epoch !== routerEpoch) return;
     ids.forEach((i) => state.ipSelected.delete(i));
     invalidateIpRoutes();
     await loadIpRoutes();
@@ -2454,18 +2609,15 @@ function renderSites() {
     empty.textContent = 'Сайтов пока нет — добавьте первый в поле выше';
     tbody.innerHTML = state.sites.map((s) => `
         <tr class="${state.sitesSelected.has(s.id) ? 'selected' : ''}">
-            <td class="col-check"><input type="checkbox" data-action="site-select" data-id="${s.id}" ${state.sitesSelected.has(s.id) ? 'checked' : ''}></td>
+            <td class="col-check"><input type="checkbox" data-action="site-select" aria-label="Выбрать ${esc(s.url)}" data-id="${s.id}" ${state.sitesSelected.has(s.id) ? 'checked' : ''}></td>
             <td class="cell-domain">${esc(s.domain)}</td>
             <td class="cell-url hide-sm"><a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer" title="${esc(s.url)}">${esc(s.url.replace(/^https?:\/\//, ''))}</a></td>
             <td class="num"><span class="badge${s.ip_count ? '' : ' zero'}">${s.ip_count}</span></td>
             <td class="hide-sm muted">${relTime(s.last_ip_update || s.updated_at)}</td>
             <td class="col-actions"><div class="actions">
-                <button class="icon-btn sm plain" data-action="site-to-list" data-id="${s.id}" title="Добавить домен в DNS-список роутера">${ICONS.list}</button>
-                <button class="icon-btn sm plain" data-action="site-to-routes" data-id="${s.id}" title="Добавить IP-адреса в IP-группу роутера" ${s.ip_count ? '' : 'disabled'}>${ICONS.router}</button>
                 <button class="icon-btn sm plain" data-action="site-refresh" data-id="${s.id}" title="Обновить IP">${ICONS.refresh}</button>
-                <button class="icon-btn sm plain" data-action="site-refresh-html" data-id="${s.id}" title="Обновить IP вместе с доменами со страницы">${ICONS.globe}</button>
                 <button class="icon-btn sm plain" data-action="site-bat" data-id="${s.id}" title="Скачать bat-файл" ${s.ip_count ? '' : 'disabled'}>${ICONS.download}</button>
-                <button class="icon-btn sm plain danger" data-action="site-delete" data-id="${s.id}" title="Удалить">${ICONS.trash}</button>
+                <button class="icon-btn sm plain" data-action="site-more" data-id="${s.id}" title="Ещё" aria-haspopup="menu" aria-label="Ещё действия с ${esc(s.url)}">${ICONS.more}</button>
             </div></td>
         </tr>`).join('');
 
@@ -2488,7 +2640,7 @@ async function refreshSites(ids, withHtml) {
 }
 
 async function deleteSites(ids) {
-    const names = state.sites.filter((s) => ids.includes(s.id)).map((s) => s.domain);
+    const names = state.sites.filter((s) => ids.includes(s.id)).map((s) => s.url);
     if (!await confirmDialog(`Удалить ${ids.length === 1 ? `сайт <b>${esc(names[0])}</b>` : `${ids.length} ${plural(ids.length, 'сайт', 'сайта', 'сайтов')}`} из списка?`)) return;
     await task('Удаление…', () => api('/api/sites', 'DELETE', { site_ids: ids }));
     ids.forEach((id) => state.sitesSelected.delete(id));
@@ -2502,9 +2654,9 @@ function downloadFile(name) {
     a.remove();
 }
 
-async function downloadBats() {
-    const ids = [...state.sitesSelected];
-    const merge = $('#merge-all').checked || !ids.length;
+async function downloadBats(siteId = null) {
+    const ids = siteId === null ? [...state.sitesSelected] : [siteId];
+    const merge = siteId === null && $('#merge-all').checked;
     const data = await task('Генерация bat-файлов…',
         () => api('/api/generate', 'POST', { site_ids: ids, merge_all: merge }));
     for (const file of data.files) {
@@ -2548,6 +2700,8 @@ const cap = {
     autoAdd: false,         // сразу добавлять новые адреса на роутер
     autoIface: '',
     autoBusy: false,
+    autoError: '',
+    autoRevision: 0,
     autoDone: new Set(),    // пары «программа + адрес», которые уже отправлялись на роутер
 };
 
@@ -2620,14 +2774,18 @@ function capBelongs(name, names = capProgramNames()) {
     return (row) => name === CAP_ALL || (row.apps?.length ? row.apps.includes(name) : names.length === 1);
 }
 
-/** Домен -> основной домен (api.discord.gg -> discord.gg). Та же логика, что на сервере, в упрощённом виде. */
+// Суффиксы передаёт сервер из того же набора, что и для сохранённых результатов.
+const multiSuffixes = new Set(window.DOMAIN_SUFFIXES?.multi);
+const sharedSuffixes = new Set(window.DOMAIN_SUFFIXES?.shared);
 function baseDomain(name) {
-    const multi = /\.(co|com|net|org|ac|gov|ne|or|msk|spb|pp)\.[a-z]{2}$/;
-    const shared = /\.(amazonaws\.com|cloudfront\.net|azureedge\.net|azurefd\.net|azurewebsites\.net|blob\.core\.windows\.net|trafficmanager\.net|cloudapp\.net|akamaized\.net|akamaiedge\.net|akamai\.net|edgekey\.net|edgesuite\.net|fastly\.net|fastlylb\.net|googleusercontent\.com|githubusercontent\.com|appspot\.com|herokuapp\.com|web\.app|firebaseapp\.com|vercel\.app|netlify\.app|pages\.dev|workers\.dev|r2\.dev|b-cdn\.net)$/;
+    name = name.toLowerCase().replace(/\.+$/, '');
+    if (!window.DOMAIN_SUFFIXES || sharedSuffixes.has(name)) return name;
     const labels = name.split('.');
-    const m = name.match(shared);
-    if (m) return labels.slice(-(m[1].split('.').length + 1)).join('.');
-    return labels.slice(multi.test(name) ? -3 : -2).join('.');
+    for (let i = 1; i < labels.length - 1; i++) {
+        if (sharedSuffixes.has(labels.slice(i).join('.'))) return labels.slice(i - 1).join('.');
+    }
+    const depth = multiSuffixes.has(labels.slice(-2).join('.')) ? 3 : 2;
+    return labels.slice(-depth).join('.');
 }
 
 function domainCoveredBy(name) {
@@ -2718,14 +2876,17 @@ async function loadCapApps() {
 
 function scheduleCapPoll() {
     clearTimeout(cap.timer);
-    if (cap.session?.running && capVisible()) cap.timer = setTimeout(pollCapture, 1000);
+    if (cap.session?.running && (capVisible() || cap.autoAdd)) cap.timer = setTimeout(pollCapture, 1000);
 }
 
 async function pollCapture() {
-    const wasRunning = cap.session?.running;
+    const session = cap.session;
+    const wasRunning = session?.running;
     const wasPending = ['pending', 'starting'].includes(cap.agent?.status);
     try {
         const st = await api('/api/capture/state');
+        if (cap.session !== session) return;
+        if (st.session?.id !== session?.id) cap.autoAdd = false;
         cap.session = st.session;
         cap.agent = st.agent;
     } catch { /* сервер занят - попробуем снова */ }
@@ -3032,6 +3193,7 @@ function renderCapResults(scope) {
             ${state.connected && state.ipRoutes !== null ? `<span class="tag ok">Уже на роутере: ${coveredIps} IP</span>` : ''}
             ${waiting ? `<label class="switch-label cap-auto" title="Новые домены и IP сразу добавляются на роутер, если их там ещё нет"><span class="switch"><input type="checkbox" data-action="cap-auto" ${cap.autoAdd ? 'checked' : ''} ${state.connected ? '' : 'disabled'}><span></span></span>Добавлять автоматически</label>` : ''}
         </div>
+        ${waiting && cap.autoError ? `<p class="warn-text" role="alert">${esc(cap.autoError)}</p>` : ''}
         ${waiting && cap.autoAdd ? `<p class="cap-auto-note">${ICONS.bolt}<span>Автодобавление включено: новые домены каждой программы попадают в DNS-список с её названием, IP — в IP-маршруты с её описанием через <b>${esc(ifaceTitle(cap.autoIface))}</b>. Учитываются параметры добавления ниже; то, что уже есть на роутере, пропускается.${cap.autoBusy ? ' <span class="muted">Добавляем…</span>' : ''}</span></p>` : ''}
         <p class="cap-summary muted">${data.history ? 'Сохранённые адреса' : esc(data.name)} · ${allGroups.length} ${plural(allGroups.length, 'домен', 'домена', 'доменов')} · ${data.ips.length} IP${state.connected ? (state.ipRoutes === null ? ' · сведения об IP-маршрутах пока не загружены' : '') : ' · подключите роутер для проверки добавленных адресов'}</p>
         <div class="cap-results">
@@ -3122,6 +3284,8 @@ async function startCapture(btn) {
             cap.selIps.clear();
             cap.autoAdd = false;
             cap.autoDone.clear();
+            cap.autoError = '';
+            cap.autoRevision++;
             renderCapture();
             scheduleCapPoll();
             if (full && ['pending', 'starting'].includes(cap.agent.status)) toast('Анализ начат. Подтвердите запрос прав администратора в окне Windows', 'info');
@@ -3169,54 +3333,70 @@ function closeCapHistory() {
  */
 async function capAutoAdd() {
     if (!cap.autoAdd || cap.autoBusy || !cap.session?.running || !state.connected) return;
+    const epoch = routerEpoch, sessionId = cap.session.id, revision = cap.autoRevision;
+    const same = () => epoch === routerEpoch && sessionId === cap.session?.id && revision === cap.autoRevision;
+    const active = () => same() && cap.autoAdd && cap.session?.running && state.connected;
     cap.autoBusy = true;
-    const report = [], errors = [];
+    const report = [];
     let created = false, ipChanged = false;
     try {
         await ensureIpRoutes();
+        if (!active()) return;
+        if (state.ipRoutes === null || state.ipError) throw new Error('Не удалось проверить текущие IP-маршруты.');
         const names = capProgramNames();
         const { domains, ips } = cap.session.results;
         for (const name of names) {
+            if (!active()) return;
             const belongs = capBelongs(name, names);
             const groups = capDomainGroups({ domains: domains.filter(belongs) });
             const fresh = (list) => [...new Set(list)].filter((x) => !cap.autoDone.has(`${name}\n${x}`));
+            const remember = (list) => list.forEach((x) => cap.autoDone.add(`${name}\n${x}`));
             const entries = fresh(cap.exact ? groups.flatMap((g) => g.names) : groups.map((g) => g.base)).filter((e) => !domainCoveredBy(e));
             let found = ips.filter(belongs).map((i) => i.ip).filter((ip) => isIpv4(ip) && !ipCoveredBy(ip));
             if (cap.agg24) found = found.map((ip) => ip.split('.').slice(0, 3).join('.') + '.0/24');
             const dests = fresh(found);
-            [...entries, ...dests].forEach((x) => cap.autoDone.add(`${name}\n${x}`));
             const done = [];
             if (entries.length) {
-                try {
-                    const g = state.groups.find((x) => ckey(x.title) === ckey(name));
-                    if (g) applyGroup((await api(`/api/router/groups/${encodeURIComponent(g.name)}/entries`, 'POST', { entries: entries.join('\n') })).group);
-                    else {
-                        await api('/api/router/groups', 'POST', { title: name, entries: entries.join('\n'), interface: cap.autoIface, auto: true, reject: false });
-                        created = true;
-                    }
-                    done.push(`${entries.length} ${plural(entries.length, 'домен', 'домена', 'доменов')}`);
-                } catch (e) { errors.push(`${name}: ${e.message}`); }
+                const g = state.groups.find((x) => ckey(x.title) === ckey(name));
+                if (g) {
+                    const result = await api(`/api/router/groups/${encodeURIComponent(g.name)}/entries`, 'POST', { entries: entries.join('\n') });
+                    if (!active()) return;
+                    applyGroup(result.group);
+                } else {
+                    await api('/api/router/groups', 'POST', { title: name, entries: entries.join('\n'), interface: cap.autoIface, auto: true, reject: false });
+                    if (!active()) return;
+                    created = true;
+                }
+                remember(entries);
+                done.push(`${entries.length} ${plural(entries.length, 'домен', 'домена', 'доменов')}`);
             }
             if (dests.length) {
-                try {
-                    const res = await api('/api/router/ip-routes', 'POST', { destinations: dests, interface: cap.autoIface, comment: name });
-                    ipChanged = true;
-                    if (res.added) done.push(`${res.added} IP`);
-                } catch (e) { errors.push(`${name}: ${e.message}`); }
+                if (!active()) return;
+                const res = await api('/api/router/ip-routes', 'POST', { destinations: dests, interface: cap.autoIface, comment: name });
+                if (!active()) return;
+                remember(dests);
+                ipChanged = true;
+                if (res.added) done.push(`${res.added} IP`);
             }
             if (done.length) report.push(`${name} — ${done.join(', ')}`);
         }
+        if (ipChanged) invalidateIpRoutes();
         if (created) await loadOverview({ quiet: true });
         else if (report.length) renderGroups();
-        if (ipChanged) { invalidateIpRoutes(); await ensureIpRoutes(); }
+        if (active() && ipChanged) await ensureIpRoutes();
     } catch (e) {
-        errors.push(e.message);
+        if (!same() || !cap.autoAdd) return;
+        cap.autoAdd = false;
+        cap.autoError = `Автодобавление приостановлено. ${e.message} Проверьте записи и включите его снова.`;
+        toast(cap.autoError, 'error');
+        invalidateIpRoutes();
+        await loadOverview({ quiet: true });
+        if (same() && state.connected) await ensureIpRoutes();
     } finally {
         cap.autoBusy = false;
+        if (capVisible()) renderCapResults('live');
     }
-    if (report.length) toast(`Добавлено автоматически: ${report.join('; ')}`, 'success');
-    if (errors.length) toast(`Автодобавление: ${errors.join('; ')}`, 'error');
-    if (capVisible()) renderCapResults('live');
+    if (active() && report.length) toast(`Добавлено автоматически: ${report.join('; ')}`, 'success');
 }
 
 /** Включение автодобавления: выбор подключения и подтверждение. true - включить. */
@@ -3232,7 +3412,7 @@ function openCapAuto() {
                     <li>домены — в DNS-список с названием программы (если списка нет, он создаётся);</li>
                     <li>IP — в IP-маршруты с описанием по названию программы.</li>
                 </ul>
-                <p class="muted">Домены и IP, которые уже маршрутизируются, пропускаются. Учитываются параметры «Добавлять отдельные поддомены» и «Объединять IP в подсети /24».</p>
+                <p class="muted">Домены и IP, которые уже маршрутизируются, пропускаются. ${cap.exact ? 'Добавляются точные домены.' : 'Основной домен охватит все его поддомены.'} ${cap.agg24 ? 'Каждая подсеть /24 охватит 256 адресов.' : 'IP добавляются по одному.'} Автодобавление продолжится на других вкладках до остановки анализа.</p>
                 <form id="cap-auto-form"><label class="field"><span>Направлять через</span><select name="interface" required>${ifaceOptions(cap.autoIface)}</select></label></form>`,
             foot: `<button class="btn ghost" data-close>Отмена</button>
                    <button class="btn primary" type="submit" form="cap-auto-form">Включить</button>`,
@@ -3298,6 +3478,8 @@ function capSelectedOnRouter(scope) {
 
 /** Удаляет с роутера IP-маршруты и записи DNS-списков после подтверждения со списком того, что исчезнет. */
 async function capRemoveFromRouter({ routes = [], entries = [] }, remember = []) {
+    const epoch = routerEpoch;
+    const payload = ipSelection(routes.map((r) => r.index), routes);
     const lines = [
         ...routes.map((r) => `<b class="mono">${esc(r.destination)}</b> — IP-маршрут ${esc(routeGroupTitle(r))} · ${esc(routeIfaceTitle(r))}`),
         ...entries.map(({ group, entry }) => `<b class="mono">${esc(entry)}</b> — DNS-список «${esc(group.title)}»`),
@@ -3307,18 +3489,21 @@ async function capRemoveFromRouter({ routes = [], entries = [] }, remember = [])
     if (!await confirmDialog(`Удалить с роутера ${lines.length} ${plural(lines.length, 'запись', 'записи', 'записей')}?
         <span class="confirm-list">${lines.slice(0, 12).map((l) => `<span>${l}</span>`).join('')}${lines.length > 12 ? `<span class="muted">и ещё ${lines.length - 12}</span>` : ''}</span>
         ${wide ? '<span class="muted">Подсеть убирается целиком — вместе с соседними адресами.</span>' : ''}`, { title: 'Убрать с роутера' })) return;
+    if (epoch !== routerEpoch) return;
     capRemember(remember);
     const errors = [];
     if (routes.length) {
-        try { await api('/api/router/ip-routes/delete', 'POST', { indices: routes.map((r) => r.index) }); }
+        try { await api('/api/router/ip-routes/delete', 'POST', payload); }
         catch (e) { errors.push(e.message); }
     }
     const byGroup = new Map();
     entries.forEach(({ group, entry }) => byGroup.set(group.name, [...(byGroup.get(group.name) || []), entry]));
     for (const [name, list] of byGroup) {
+        if (epoch !== routerEpoch) return;
         try { applyGroup((await api(`/api/router/groups/${encodeURIComponent(name)}/entries`, 'DELETE', { entries: list })).group); }
         catch (e) { errors.push(e.message); }
     }
+    if (epoch !== routerEpoch) return;
     if (routes.length) { invalidateIpRoutes(); await ensureIpRoutes(); }
     if (entries.length) renderGroups();
     if (errors.length) toast(errors.join('; '), 'error');
@@ -3331,7 +3516,7 @@ async function capSetRoutesEnabled(routes, enabled) {
     const ids = [...new Set(routes.filter((r) => r.enabled !== enabled).map((r) => r.index))];
     if (!ids.length) return toast(enabled ? 'Маршруты уже включены' : 'Маршруты уже выключены', 'info', { timeout: 2500 });
     try {
-        const res = await api('/api/router/ip-routes/toggle', 'POST', { indices: ids, enabled });
+        const res = await api('/api/router/ip-routes/toggle', 'POST', { ...ipSelection(ids), enabled });
         invalidateIpRoutes({ keepData: true });
         (state.ipRoutes || []).forEach((r) => { if (ids.includes(r.index)) r.enabled = enabled; });
         toast(res.message, 'success', { timeout: 2500 });
@@ -3346,7 +3531,7 @@ async function capSetGroupEnabled(group, enabled) {
     const ids = group.routes.filter((r) => r.enabled !== enabled).map((r) => r.index);
     if (!ids.length) return;
     try {
-        const res = await api('/api/router/dns-routes/toggle', 'POST', { indices: ids, enabled });
+        const res = await api('/api/router/dns-routes/toggle', 'POST', { indices: ids, enabled, expected_routes: dnsSelection(ids) });
         group.routes.forEach((r) => { if (ids.includes(r.index)) r.enabled = enabled; });
         renderGroups();
         toast(res.message, 'success', { timeout: 2500 });
@@ -3652,8 +3837,13 @@ function openMoveEntry(from, entry) {
 }
 
 async function deleteIpRoutes(ids) {
-    if (!await confirmDialog(`Удалить ${ids.length} ${plural(ids.length, 'маршрут', 'маршрута', 'маршрутов')} с роутера?`)) return;
-    await task('Удаление маршрутов…', () => api('/api/router/ip-routes/delete', 'POST', { indices: ids }));
+    const epoch = routerEpoch;
+    const payload = ipSelection(ids);
+    const visible = new Set(ipShownGroups().flatMap((g) => g.shown.map((r) => r.index)));
+    const hidden = ids.filter((id) => !visible.has(id)).length;
+    if (!await confirmDialog(`Удалить ${ids.length} ${plural(ids.length, 'маршрут', 'маршрута', 'маршрутов')} с роутера «${esc(routerName())}»?${hidden ? ` Фильтр скрывает ${hidden} из них.` : ''}`,
+        { ok: `Удалить ${ids.length}` }) || epoch !== routerEpoch) return;
+    await task('Удаление маршрутов…', () => api('/api/router/ip-routes/delete', 'POST', payload));
     ids.forEach((i) => state.ipSelected.delete(i));
     invalidateIpRoutes();
     await loadIpRoutes();
@@ -3672,6 +3862,16 @@ const actions = {
         const n = el.dataset.group;
         state.expanded.has(n) ? state.expanded.delete(n) : state.expanded.add(n);
         renderGroups();
+    },
+    'group-more'(el) {
+        const rect = el.getBoundingClientRect();
+        showMenu(rect.left, rect.bottom, [
+            { label: 'Копировать записи', icon: ICONS.copy, run: () => actions['group-copy'](el) },
+            { label: 'Скачать TXT', icon: ICONS.download, run: () => actions['group-export'](el) },
+            '-',
+            { label: 'Удалить список', danger: true, icon: ICONS.trash, run: () => actions['group-delete'](el) },
+        ]);
+        ctxMenu.querySelector('button').focus();
     },
     'group-copy': (el) => copyText(findGroup(el.dataset.group).entries.join('\n')),
     'dns-view'(el) {
@@ -3720,7 +3920,7 @@ const actions = {
         const title = await promptDialog({ title: 'Переименовать список', label: 'Название', value: g.title });
         if (!title || title === g.title) return;
         try {
-            const data = await api(`/api/router/groups/${encodeURIComponent(g.name)}`, 'PUT', { title, entries: g.entries });
+            const data = await api(`/api/router/groups/${encodeURIComponent(g.name)}`, 'PUT', { title });
             applyGroup(data.group);
             renderGroups();
             toast('Список переименован', 'success');
@@ -3741,10 +3941,11 @@ const actions = {
     transfer: () => openTransfer(),
     async 'group-clean'(el) {
         const g = findGroup(el.dataset.group);
+        const original = { expected_entries: [...g.entries], expected_title: g.title };
         const keep = g.entries.filter((e) => entryNote(g, e)?.cls !== 'redundant');
         const n = g.entries.length - keep.length;
         if (!await confirmDialog(`Убрать из «${esc(g.title)}» ${n} ${plural(n, 'лишнюю запись', 'лишние записи', 'лишних записей')}? Их уже покрывают родительские домены этого списка — работа сайтов не изменится.`, { ok: 'Убрать', danger: false })) return;
-        const data = await task('Очистка списка…', () => api(`/api/router/groups/${encodeURIComponent(g.name)}`, 'PUT', { entries: keep }));
+        const data = await task('Очистка списка…', () => api(`/api/router/groups/${encodeURIComponent(g.name)}`, 'PUT', { ...original, entries: keep }));
         applyGroup(data.group);
         renderGroups();
     },
@@ -3768,7 +3969,12 @@ const actions = {
         renderIpRoutes();
     },
     'ipg-select'(el) {
-        ipGroupRoutes(el.dataset.comment).forEach((r) => (el.checked ? state.ipSelected.add(r.index) : state.ipSelected.delete(r.index)));
+        ipShownGroups().find((g) => g.comment === el.dataset.comment)?.shown.forEach((r) =>
+            el.checked ? state.ipSelected.add(r.index) : state.ipSelected.delete(r.index));
+        renderIpRoutes();
+    },
+    'ipg-select-all'(el) {
+        ipGroupRoutes(el.dataset.comment).forEach((r) => state.ipSelected.add(r.index));
         renderIpRoutes();
     },
     'ipg-enable': (el) => setIpEnabled(ipGroupRoutes(el.dataset.comment).map((r) => r.index), el.checked),
@@ -3784,14 +3990,15 @@ const actions = {
     'ipg-clean': (el) => cleanIpGroup(el.dataset.comment),
     'ip-dups': () => openIpDuplicates(),
     async 'route-delete'(el) {
-        if (!await confirmDialog('Удалить правило маршрутизации? Сам список доменов останется.')) return;
-        await task('Удаление правила…', () => api('/api/router/dns-routes/delete', 'POST', { index: el.dataset.index }));
+        const index = el.dataset.index, expected_routes = dnsSelection([index]), epoch = routerEpoch;
+        if (!await confirmDialog('Удалить правило маршрутизации? Сам список доменов останется.') || epoch !== routerEpoch) return;
+        await task('Удаление правила…', () => api('/api/router/dns-routes/delete', 'POST', { index, expected_routes }));
         await loadOverview({ quiet: true });
     },
     async 'route-toggle'(el) {
         const enabled = el.checked;
         try {
-            await api('/api/router/dns-routes/toggle', 'POST', { index: el.dataset.index, enabled });
+            await api('/api/router/dns-routes/toggle', 'POST', { index: el.dataset.index, enabled, expected_routes: dnsSelection([el.dataset.index]) });
             state.groups.flatMap((g) => g.routes).filter((r) => r.index === el.dataset.index).forEach((r) => { r.enabled = enabled; });
             renderGroups();
             toast(enabled ? 'Правило включено' : 'Правило выключено', 'success', { timeout: 1800 });
@@ -3810,8 +4017,8 @@ const actions = {
     },
     'ip-clear-selection'() { state.ipSelected.clear(); renderIpRoutes(); },
     'ip-check-all'(el) {
-        if (el.checked) ipShownGroups().forEach((g) => g.shown.forEach((r) => state.ipSelected.add(r.index)));
-        else state.ipSelected.clear();
+        ipShownGroups().forEach((g) => g.shown.forEach((r) =>
+            el.checked ? state.ipSelected.add(r.index) : state.ipSelected.delete(r.index)));
         renderIpRoutes();
     },
     'ip-select-all'() { (state.ipRoutes || []).forEach((r) => state.ipSelected.add(r.index)); renderIpRoutes(); },
@@ -3820,7 +4027,7 @@ const actions = {
     async 'ip-toggle'(el) {
         const enabled = el.checked;
         try {
-            await api('/api/router/ip-routes/toggle', 'POST', { index: el.dataset.index, enabled });
+            await api('/api/router/ip-routes/toggle', 'POST', { index: el.dataset.index, enabled, expected_routes: ipSelection([el.dataset.index]).expected_routes });
             invalidateIpRoutes({keepData: true});
             const r = (state.ipRoutes || []).find((x) => x.index === el.dataset.index);
             if (r) r.enabled = enabled;
@@ -3837,10 +4044,22 @@ const actions = {
         el.checked ? state.sitesSelected.add(id) : state.sitesSelected.delete(id);
         renderSites();
     },
+    'site-more'(el) {
+        const site = state.sites.find((s) => s.id === +el.dataset.id);
+        const rect = el.getBoundingClientRect();
+        showMenu(rect.left, rect.bottom, [
+            { label: 'Добавить домен в DNS-список', icon: ICONS.list, run: () => actions['site-to-list'](el) },
+            { label: 'Добавить адреса в IP-группу', icon: ICONS.router, disabled: !site.ip_count, run: () => actions['site-to-routes'](el) },
+            { label: 'Обновить IP с учётом страницы', icon: ICONS.globe, run: () => actions['site-refresh-html'](el) },
+            '-',
+            { label: 'Удалить сайт', danger: true, icon: ICONS.trash, run: () => actions['site-delete'](el) },
+        ]);
+        ctxMenu.querySelector('button').focus();
+    },
     'site-refresh': (el) => refreshSites([+el.dataset.id], false),
     'site-refresh-html': (el) => refreshSites([+el.dataset.id], true),
     'site-delete': (el) => deleteSites([+el.dataset.id]),
-    'site-bat': (el) => downloadFile(state.sites.find((s) => s.id === +el.dataset.id).bat_name),
+    'site-bat': (el) => downloadBats(+el.dataset.id).catch(() => {}),
     'site-to-list': (el) => openPickGroup([state.sites.find((s) => s.id === +el.dataset.id).domain], 'Домен → DNS-список'),
     'sites-refresh': () => refreshSites([...state.sitesSelected], false),
     'sites-refresh-html': () => refreshSites([...state.sitesSelected], true),
@@ -3913,6 +4132,7 @@ const actions = {
     },
     'cap-setup-close'() { cap.setup = false; renderCapture(); },
     async 'cap-auto'(el) {
+        cap.autoRevision++;
         if (!el.checked) {
             cap.autoAdd = false;
             renderCapResults('live');
@@ -3920,8 +4140,11 @@ const actions = {
         }
         el.checked = false;
         if (!state.connected) return openSettings();
-        if (!await openCapAuto()) return;
+        const epoch = routerEpoch, session = cap.session?.id;
+        if (!await openCapAuto() || epoch !== routerEpoch || cap.session?.id !== session || !cap.session?.running) return;
+        cap.autoError = '';
         cap.autoAdd = true;
+        scheduleCapPoll();
         renderCapResults('live');
         capAutoAdd();
     },

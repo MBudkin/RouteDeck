@@ -1,6 +1,7 @@
 """Real UI regression with explicit offline GitHub fixtures; no screenshots."""
 import json, logging, os, sys, tempfile, threading
 from pathlib import Path
+from playwright.sync_api import sync_playwright
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
@@ -12,7 +13,6 @@ with tempfile.TemporaryDirectory(prefix='updates-ui-') as data:
     os.environ['S4R_DATA_DIR']=data
     import app
     from werkzeug.serving import make_server
-    from playwright.sync_api import sync_playwright
     server=make_server('127.0.0.1',0,app.app,threaded=True)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     url=f'http://127.0.0.1:{server.server_port}'

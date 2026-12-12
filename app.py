@@ -22,7 +22,7 @@ from logging.handlers import RotatingFileHandler
 from typing import Callable, Dict, List
 from urllib.parse import urlparse
 
-from flask import Flask, render_template, request, jsonify, send_from_directory, send_file, abort, has_request_context
+from flask import Flask, render_template, request, jsonify, send_from_directory, send_file, abort, g, has_request_context
 
 from services.database import Database
 from services.bat_generator import BatGenerator
@@ -33,6 +33,7 @@ from services import amnezia, transfer
 from services.updates import UpdateManager, UpdateError
 from services.capture.session import CaptureManager, agent_command_factory, list_apps
 from services.capture.store import CaptureStore
+from services.capture.netutil import domain_suffixes
 from services.keenetic import (
     KeeneticClient, KeeneticError, KeeneticAuthError, MAX_GROUP_ENTRIES,
     normalize_entry, parse_entries,
@@ -193,15 +194,20 @@ def extract_base_domain(url: str) -> str:
 
 def site_view(site: Dict) -> Dict:
     site = dict(site)
-    site['bat_name'] = bat_generator.bat_filename(site['domain'])
+    site['bat_name'] = bat_generator.bat_filename(site['domain'], site['id'])
     site['ip_count'] = len(site.get('ip_addresses') or [])
     return site
 
 
 def router_id() -> str:
     """Роутер текущего запроса: из заголовка X-Router (страница знает, с каким роутером работает) или активный."""
-    wanted = request.headers.get('X-Router', '') if has_request_context() else ''
-    return wanted if settings.has_router(wanted) else settings.active_id
+    if not has_request_context():
+        return settings.active_id
+    if not hasattr(g, 'router_id'):
+        g.router_id = request.headers.get('X-Router', settings.active_id)
+    if (g.router_id or 'X-Router' in request.headers) and not settings.has_router(g.router_id):
+        raise ValueError('Выбранный роутер больше недоступен. Обновите страницу.')
+    return g.router_id
 
 
 def router() -> KeeneticClient:
@@ -232,12 +238,10 @@ def backup_router_change(client: KeeneticClient, operation: str) -> str:
     os.makedirs(folder, exist_ok=True)
     filename = f'before-{operation}-{datetime.now():%Y%m%d-%H%M%S-%f}.json'
     backup = os.path.join(folder, filename)
-    data = transfer.export_config(client, app_name=APP_NAME)
+    data = transfer.export_config(client, app_name=APP_NAME, snapshot=True)
     data['configuration_source'] = 'running'
     data['operation'] = operation
     data['router_id'] = router_id()
-    # Дополнительно сохраняем шлюзы, метрики, маршрут по умолчанию и index.
-    data['ip_routes_snapshot'] = [r.to_dict() for r in client.ip_routes()]
     with open(backup, 'x', encoding='utf-8') as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     logger.info('Копия перед %s: DNS-списков %s, IP-маршрутов %s; %s',
@@ -246,7 +250,9 @@ def backup_router_change(client: KeeneticClient, operation: str) -> str:
 
 
 def remember_interface(interface: str):
-    settings.update(router_id(), default_interface=interface)
+    rid = router_id()
+    if rid:
+        settings.save_router(rid, default_interface=interface)
 
 
 def refresh_site_ips(sites: List[Dict], with_html: bool) -> List[Dict]:
@@ -254,14 +260,15 @@ def refresh_site_ips(sites: List[Dict], with_html: bool) -> List[Dict]:
     def work(site):
         try:
             if with_html:
-                result = bat_generator.update_site_ips_with_html(site['domain'], site['url'])
+                result = bat_generator.update_site_ips_with_html(site['domain'], site['url'], site_id=site['id'])
             else:
-                result = bat_generator.update_site_ips(site['domain'], site['url'])
+                result = bat_generator.update_site_ips(site['domain'], site['url'], site_id=site['id'])
             if not result['success']:
                 return {'site_id': site['id'], 'domain': site['domain'], 'success': False,
                         'error': result.get('error') or 'Неизвестная ошибка'}
             ips = set(result.get('ip_addresses', []))
-            db.update_site_ips(site['id'], ips, set())
+            if not db.update_site_ips(site['id'], ips, set()):
+                raise ValueError('Не удалось сохранить IP-адреса сайта')
             return {'site_id': site['id'], 'domain': site['domain'],
                     'success': True, 'ip_count': len(ips)}
         except Exception as e:
@@ -277,7 +284,8 @@ def refresh_site_ips(sites: List[Dict], with_html: bool) -> List[Dict]:
 
 @app.route('/')
 def index():
-    return render_template('index.html', app_name=APP_NAME, app_version=APP_VERSION)
+    return render_template('index.html', app_name=APP_NAME, app_version=APP_VERSION,
+                           domain_suffixes=domain_suffixes())
 
 
 @app.route('/favicon.ico')
@@ -333,7 +341,7 @@ def add_site():
     if not site_id:
         return jsonify({'success': False, 'error': 'Ошибка добавления сайта'}), 500
     if ip_addresses:
-        bat_generator.write_site_routes(domain, url, ip_addresses)
+        bat_generator.write_site_routes(domain, url, ip_addresses, site_id)
     return jsonify({'success': True, 'site': site_view(db.get_site(site_id)),
                     'message': f'Сайт {domain} добавлен, найдено IP: {len(ip_addresses)}'})
 
@@ -363,9 +371,10 @@ def delete_sites():
 
     sites = db.get_sites_by_ids(site_ids)
     deleted = db.delete_sites(site_ids)
-    # bat-файл удаляем, только если домен больше не используется другими записями.
+    # Старые версии создавали один общий файл на домен.
     remaining = {s['domain'] for s in db.get_all_sites(active_only=False)}
     for site in sites:
+        bat_generator.delete_bat_file(site['domain'], site['id'])
         if site['domain'] not in remaining:
             bat_generator.delete_bat_file(site['domain'])
     return jsonify({'success': True, 'deleted': deleted, 'message': f'Удалено сайтов: {deleted}'})
@@ -416,9 +425,10 @@ def generate_bat_files():
     files = []
     for site in sites:
         if site.get('ip_addresses'):
-            bat_generator.write_site_routes(site['domain'], site['url'], set(site['ip_addresses']))
-            files.append(bat_generator.bat_filename(site['domain']))
-    files = list(dict.fromkeys(files))
+            bat_generator.write_site_routes(site['domain'], site['url'], set(site['ip_addresses']), site['id'])
+            files.append(bat_generator.bat_filename(site['domain'], site['id']))
+    if not files:
+        raise ValueError('У выбранных сайтов пока нет IP-адресов. Сначала обновите адреса.')
     return jsonify({'success': True, 'files': files,
                     'message': f'Сгенерировано bat-файлов: {len(files)}'})
 
@@ -523,12 +533,10 @@ def router_test():
 @api
 def router_overview():
     client = router()
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        f_sys = pool.submit(client.system_info)
-        f_ifaces = pool.submit(client.interfaces)
-        f_groups = pool.submit(client.groups)
-        f_routes = pool.submit(client.dns_routes)
-        system, interfaces, groups, routes = (f.result() for f in (f_sys, f_ifaces, f_groups, f_routes))
+    # Один клиент последовательно читает RCI. Получаем согласованный обзор.
+    with client._lock:
+        system, interfaces = client.system_info(), client.interfaces()
+        groups, routes = client.groups(), client.dns_routes()
 
     names = {i['id']: i for i in interfaces}
     result_groups = []
@@ -565,12 +573,32 @@ def router_group_create():
 @app.route('/api/router/groups/<name>', methods=['PUT'])
 @api
 def router_group_update(name: str):
-    """Полностью заменяет содержимое списка (и, если передано, название)."""
     data = body()
-    entries = parse_entries(data.get('entries', []))['valid']
-    description = data.get('title')
-    group = router().set_group_entries(name, entries,
-                                       description.strip() if isinstance(description, str) else None)
+    client = router()
+    title = data.get('title')
+    if title is not None:
+        title = title.strip()
+        if not title:
+            raise ValueError('Укажите название списка')
+    if 'entries' not in data:
+        group = client.rename_group(name, title)
+    else:
+        with client._lock:
+            current = client.get_group(name)
+            if (not current or data.get('expected_entries') != current.entries
+                    or data.get('expected_title') != current.title):
+                raise ValueError('Список изменился. Обновите его перед сохранением.')
+            if not isinstance(data['entries'], list):
+                raise ValueError('Некорректный список записей')
+            entries = []
+            for raw in data['entries']:
+                if not isinstance(raw, str):
+                    raise ValueError('Некорректная запись списка')
+                value = raw if raw in current.entries else normalize_entry(raw)
+                if not value:
+                    raise ValueError(f'Некорректная запись: {raw}')
+                entries.append(value)
+            group = client.set_group_entries(name, entries, title, expected=current)
     return jsonify({'success': True, 'group': group.to_dict(), 'message': 'Список сохранён'})
 
 
@@ -580,12 +608,13 @@ def router_group_add(name: str):
     """Добавляет записи в список, пропуская уже существующие."""
     parsed = parse_entries(body().get('entries', ''))
     client = router()
-    group = client.get_group(name)
-    if group is None:
-        raise ValueError('Список не найден на роутере')
-    new = [e for e in parsed['valid'] if e not in group.entries]
-    if new:
-        group = client.set_group_entries(name, group.entries + new)
+    with client._lock:
+        group = client.get_group(name)
+        if group is None:
+            raise ValueError('Список не найден на роутере')
+        new = [e for e in parsed['valid'] if e not in group.entries]
+        if new:
+            group = client.set_group_entries(name, group.entries + new, expected=group)
     return jsonify({'success': True, 'group': group.to_dict(), 'added': new,
                     'invalid': parsed['invalid'],
                     'message': f'Добавлено: {len(new)}' if new else 'Все записи уже есть в списке'})
@@ -594,13 +623,14 @@ def router_group_add(name: str):
 @app.route('/api/router/groups/<name>/entries', methods=['DELETE'])
 @api
 def router_group_remove(name: str):
-    remove = {normalize_entry(e) or e for e in (body().get('entries') or [])}
     client = router()
-    group = client.get_group(name)
-    if group is None:
-        raise ValueError('Список не найден на роутере')
-    left = [e for e in group.entries if e not in remove]
-    group = client.set_group_entries(name, left)
+    with client._lock:
+        group = client.get_group(name)
+        if group is None:
+            raise ValueError('Список не найден на роутере')
+        remove = set(body().get('entries') or []).intersection(group.entries)
+        left = [e for e in group.entries if e not in remove]
+        group = client.set_group_entries(name, left, expected=group)
     return jsonify({'success': True, 'group': group.to_dict(),
                     'message': f'Удалено: {len(remove)}'})
 
@@ -610,8 +640,11 @@ def router_group_remove(name: str):
 def router_groups_merge():
     """Объединяет выбранные списки в target, остальные удаляются."""
     data = body()
-    result = router().merge_groups(str(data.get('target') or ''), [str(n) for n in data.get('sources') or []],
-                                   (data.get('title') or '').strip() or None)
+    client = router()
+    with client._lock:
+        backup_router_change(client, 'dns-merge')
+        result = client.merge_groups(str(data.get('target') or ''), [str(n) for n in data.get('sources') or []],
+                                     (data.get('title') or '').strip() or None)
     return jsonify({'success': True, 'group': result['group'].to_dict(), 'removed': result['removed'],
                     'rules_moved': result['rules_moved'],
                     'message': f"Объединено списков: {len(result['removed']) + 1}, записей: {result['entries']}"})
@@ -643,7 +676,7 @@ def router_dns_route_toggle():
     data = body()
     indices = [str(i) for i in data.get('indices') or []] or [str(data.get('index', ''))]
     enabled = bool(data.get('enabled'))
-    n = router().set_dns_routes_enabled(indices, enabled)
+    n = router().set_dns_routes_enabled(indices, enabled, data.get('expected_routes'))
     if 'indices' not in data:
         return jsonify({'success': True, 'changed': n, 'message': 'Правило включено' if enabled else 'Правило выключено'})
     word = 'Включено' if enabled else 'Выключено'
@@ -669,7 +702,7 @@ def router_dns_route_update():
 @app.route('/api/router/dns-routes/delete', methods=['POST'])
 @api
 def router_dns_route_delete():
-    router().delete_dns_route(str(body().get('index', '')))
+    router().delete_dns_route(str(body().get('index', '')), body().get('expected_routes'))
     return jsonify({'success': True, 'message': 'Правило удалено'})
 
 
@@ -747,8 +780,11 @@ def _import_args():
 @app.route('/api/router/import/preview', methods=['POST'])
 @api
 def router_import_preview():
-    plan = transfer.plan_import(router(), **_import_args())
-    return jsonify({'success': True, 'summary': plan['summary'], 'commands': len(plan['commands'])})
+    client = router()
+    with client._lock:
+        plan = transfer.plan_import(client, **_import_args())
+    return jsonify({'success': True, 'summary': plan['summary'], 'commands': len(plan['commands']),
+                    'preview_id': transfer.preview_id(plan, router_id())})
 
 
 @app.route('/api/router/import', methods=['POST'])
@@ -756,14 +792,17 @@ def router_import_preview():
 def router_import():
     client = router()
     args = _import_args()
-    # Резервная копия текущей конфигурации - чтобы импорт можно было откатить.
-    os.makedirs('backups', exist_ok=True)
-    backup = os.path.join(DATA_DIR, 'backups', f"before-import-{datetime.now():%Y%m%d-%H%M%S}.json")
-    with open(backup, 'w', encoding='utf-8') as f:
-        json.dump(transfer.export_config(client, app_name=APP_NAME), f, ensure_ascii=False, indent=2)
-
-    plan = transfer.plan_import(client, **args)
-    transfer.apply_import(client, plan)
+    with client._lock:
+        plan = transfer.plan_import(client, **args)
+        if body().get('preview_id') != transfer.preview_id(plan, router_id()):
+            raise ValueError('План импорта изменился. Проверьте обновлённый предпросмотр.')
+        if not plan['commands']:
+            raise ValueError('Нет изменений для импорта')
+        backup = backup_router_change(client, 'import')
+        try:
+            transfer.apply_import(client, plan)
+        except KeeneticError as e:
+            raise KeeneticError(f'{e} Проверьте результат перед повтором. Копия: {backup}') from e
     logger.info(f"Импорт ({args['mode']}): {plan['summary']}, резервная копия: {backup}")
     return jsonify({'success': True, 'summary': plan['summary'], 'backup': backup,
                     'message': 'Импорт выполнен'})
@@ -790,12 +829,12 @@ def router_ip_routes_add():
     comment = (data.get('comment') or '').strip()
     auto = bool(data.get('auto', True))
     client = router()
-    total = {'added': 0, 'updated': 0, 'skipped': 0}
+    total = {'added': 0, 'updated': 0, 'skipped': 0, 'invalid': 0}
 
     def add(dests, note):
         result = client.add_ip_routes(dests, interface, auto=auto, comment=note)
         for k in total:
-            total[k] += result[k]
+            total[k] += result.get(k, 0)
 
     if data.get('destinations'):
         add(list(data['destinations']), comment)
@@ -808,6 +847,10 @@ def router_ip_routes_add():
         parts.append(f"добавлено {total['added']}")
     if total['updated']:
         parts.append(f"дополнено описание у {total['updated']}")
+    if total['invalid']:
+        if not any(total[k] for k in ('added', 'updated', 'skipped')):
+            raise ValueError('Проверьте IPv4-адреса и маски подсетей')
+        parts.append(f"некорректных адресов: {total['invalid']}")
     if total['skipped']:
         parts.append(f"пропущено локальных адресов: {total['skipped']}")
     return jsonify({'success': True, **total,
@@ -819,7 +862,8 @@ def router_ip_routes_add():
 def router_ip_routes_comment():
     data = body()
     comment = (data.get('comment') or '').strip()
-    changed = router().set_ip_routes_comment([str(i) for i in data.get('indices') or []], comment)
+    changed = router().set_ip_routes_comment([str(i) for i in data.get('indices') or []], comment,
+                                             data.get('expected_routes'))
     return jsonify({'success': True, 'changed': changed, 'message': f'Описание обновлено у {changed}'})
 
 
@@ -860,7 +904,15 @@ def router_move():
 @app.route('/api/router/ip-routes/delete', methods=['POST'])
 @api
 def router_ip_routes_delete():
-    deleted = router().delete_ip_routes([str(i) for i in body().get('indices') or []])
+    data = body()
+    if not data.get('indices') or not data.get('expected_routes'):
+        raise ValueError('Обновите маршруты и повторите выбор')
+    client = router()
+    with client._lock:
+        if data.get('expected_table') is not None:
+            backup_router_change(client, 'duplicates')
+        deleted = client.delete_ip_routes([str(i) for i in data['indices']], data['expected_routes'],
+                                          data.get('expected_table'))
     return jsonify({'success': True, 'deleted': deleted, 'message': f'Удалено маршрутов: {deleted}'})
 
 
@@ -871,7 +923,7 @@ def router_ip_route_toggle():
     data = body()
     indices = [str(i) for i in data.get('indices') or []] or [str(data.get('index', ''))]
     enabled = bool(data.get('enabled'))
-    n = router().set_ip_routes_enabled(indices, enabled)
+    n = router().set_ip_routes_enabled(indices, enabled, data.get('expected_routes'))
     word = 'Включено' if enabled else 'Выключено'
     return jsonify({'success': True, 'changed': n, 'message': f'{word} маршрутов: {n}'})
 

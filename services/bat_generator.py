@@ -32,12 +32,12 @@ class BatGenerator:
         # Создаём директорию если не существует
         os.makedirs(bat_dir, exist_ok=True)
 
-    def _bat_path_for_domain(self, domain: str) -> str:
+    def _bat_path_for_domain(self, domain: str, site_id: Optional[int] = None) -> str:
         """Возвращает безопасный путь к bat-файлу домена."""
-        safe_name = self._safe_bat_filename(domain)
+        safe_name = self._safe_bat_filename(domain, site_id)
         return os.path.join(self.bat_dir, safe_name)
 
-    def _safe_bat_filename(self, domain: str) -> str:
+    def _safe_bat_filename(self, domain: str, site_id: Optional[int] = None) -> str:
         """Формирует имя bat-файла без символов путей и Windows-разделителей."""
         import re
 
@@ -46,16 +46,18 @@ class BatGenerator:
         clean = clean.strip('._-')
         if not clean:
             clean = 'routes'
-        return f"{clean}.bat"
+        suffix = '' if site_id is None else f"-{int(site_id)}"
+        return f"{clean[:160]}{suffix}.bat"
 
-    def write_site_routes(self, domain: str, url: str, ip_addresses: Set[str]) -> str:
+    def write_site_routes(self, domain: str, url: str, ip_addresses: Set[str],
+                          site_id: Optional[int] = None) -> str:
         """Записывает маршруты сайта и возвращает путь к созданному bat-файлу."""
-        bat_file_path = self._bat_path_for_domain(domain)
+        bat_file_path = self._bat_path_for_domain(domain, site_id)
         self._write_bat_file(bat_file_path, domain, url, ip_addresses)
         return bat_file_path
     
     def generate_for_site(self, domain: str, url: str, merge_all: bool = False,
-                          force: bool = False) -> Dict:
+                          force: bool = False, site_id: Optional[int] = None) -> Dict:
         """
         Генерирует bat-файл для одного сайта.
         
@@ -99,7 +101,7 @@ class BatGenerator:
                 return result
             
             # Генерируем bat-файл
-            bat_file_path = self.write_site_routes(domain, url, ip_addresses)
+            bat_file_path = self.write_site_routes(domain, url, ip_addresses, site_id)
             
             result['bat_file'] = bat_file_path
             result['success'] = True
@@ -143,7 +145,7 @@ class BatGenerator:
                 })
                 continue
             
-            result = self.generate_for_site(domain, url, merge_all=False)
+            result = self.generate_for_site(domain, url, merge_all=False, site_id=site.get('id'))
             results.append(result)
             
             if result['success']:
@@ -155,7 +157,7 @@ class BatGenerator:
         
         return results
     
-    def update_site_ips(self, domain: str, url: str) -> Dict:
+    def update_site_ips(self, domain: str, url: str, site_id: Optional[int] = None) -> Dict:
         """
         Обновляет IP-адреса для сайта и перезаписывает bat-файл.
         Получает IP только для домена (без извлечения ссылок из HTML).
@@ -196,7 +198,7 @@ class BatGenerator:
                 return result
             
             # Генерируем bat-файл
-            bat_file_path = self.write_site_routes(domain, url, ip_addresses)
+            bat_file_path = self.write_site_routes(domain, url, ip_addresses, site_id)
             
             result['bat_file'] = bat_file_path
             result['success'] = True
@@ -209,7 +211,7 @@ class BatGenerator:
         
         return result
     
-    def update_site_ips_with_html(self, domain: str, url: str) -> Dict:
+    def update_site_ips_with_html(self, domain: str, url: str, site_id: Optional[int] = None) -> Dict:
         """
         Обновляет IP-адреса для сайта с извлечением ссылок из HTML.
         Получает IP для домена и всех связанных доменов из HTML страницы.
@@ -222,11 +224,11 @@ class BatGenerator:
             Словарь с результатом обновления
         """
         # Перегенерируем bat-файл с извлечением ссылок из HTML
-        return self.generate_for_site(domain, url, force=True)
+        return self.generate_for_site(domain, url, force=True, site_id=site_id)
 
-    def bat_filename(self, domain: str) -> str:
+    def bat_filename(self, domain: str, site_id: Optional[int] = None) -> str:
         """Имя bat-файла домена (как оно будет сохранено на диске)."""
-        return self._safe_bat_filename(domain)
+        return self._safe_bat_filename(domain, site_id)
     
     def _get_all_domains(self, url: str) -> Set[str]:
         """Получает все связанные домены из HTML страницы."""
@@ -292,18 +294,9 @@ class BatGenerator:
     
     def _write_all_routes(self, ip_addresses: Set[str], sites: List[Dict]):
         """Записывает объединённый файл маршрутов."""
-        from services.subnet_generator import format_route_command
-        
-        # Создаём путь к файлу в папке bat_files
-        all_routes_path = os.path.join(self.bat_dir, self.all_routes_file)
-        
-        with open(all_routes_path, 'w', encoding='utf-8') as f:
-            # Только маршруты
-            for ip_address in sorted(ip_addresses):
-                command = format_route_command(ip_address)
-                if command:
-                    f.write(command + "\n")
-    
+        path = os.path.join(self.bat_dir, self.all_routes_file)
+        self._write_bat_file(path, '', '', ip_addresses)
+
     def _add_to_all_routes(self, ip_addresses: Set[str]):
         """Добавляет маршруты в существующий all-routes.bat."""
         all_routes_path = os.path.join(self.bat_dir, self.all_routes_file)
@@ -317,9 +310,9 @@ class BatGenerator:
                 files.append(os.path.join(self.bat_dir, filename))
         return sorted(files)
     
-    def delete_bat_file(self, domain: str) -> bool:
+    def delete_bat_file(self, domain: str, site_id: Optional[int] = None) -> bool:
         """Удаляет bat-файл для указанного домена."""
-        bat_file = self._bat_path_for_domain(domain)
+        bat_file = self._bat_path_for_domain(domain, site_id)
         if os.path.exists(bat_file):
             try:
                 os.remove(bat_file)

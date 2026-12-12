@@ -109,6 +109,9 @@ class DNSResolver:
         except Exception:
             pass
         
+        if not self.ipv6:
+            return ip_set
+
         # AAAA записи (IPv6)
         try:
             answer = resolver.resolve(domain, 'AAAA')

@@ -1,13 +1,14 @@
 """Offline tests for merging DNS lists on the router."""
 import unittest
+from unittest.mock import patch
 
-from services.keenetic import MAX_GROUP_ENTRIES, DnsRoute, DomainGroup, KeeneticClient
+from services.keenetic import MAX_GROUP_ENTRIES, DnsRoute, DomainGroup, KeeneticClient, KeeneticError
 
 
-class FakeRouter:
-    merge_groups = KeeneticClient.merge_groups
+class FakeRouter(KeeneticClient):
 
     def __init__(self, groups, routes):
+        super().__init__('router.invalid', 'test', '')
         self._groups = {g.name: g for g in groups}
         self._routes = list(routes)
         self.added, self.deleted = [], []
@@ -18,17 +19,27 @@ class FakeRouter:
     def dns_routes(self):
         return list(self._routes)
 
-    def set_group_entries(self, name, entries, description=None):
-        g = self._groups[name]
-        self._groups[name] = DomainGroup(name, description or g.description, list(entries))
-        return self._groups[name]
-
-    def add_dns_route(self, group, interface, auto=True, reject=False):
-        self.added.append((group, interface, auto, reject))
-
-    def delete_group(self, name):
-        self.deleted.append(name)
-        del self._groups[name]
+    def write(self, commands, save=True):
+        for command in commands:
+            if 'object-group' in command:
+                data = command['object-group']['fqdn']
+                if data.get('no'):
+                    self.deleted.append(data['name'])
+                    del self._groups[data['name']]
+                else:
+                    name, body = next(iter(data.items()))
+                    group = self._groups[name]
+                    group.description = body.get('description', group.description)
+                    group.entries.extend(r['address'] for r in body.get('include', []))
+            else:
+                r = command['dns-proxy']['route']
+                if r.get('no'):
+                    self._routes = [old for old in self._routes
+                                    if (old.group, old.interface) != (r['group'], r['interface'])]
+                else:
+                    self.added.append((r['group'], r['interface'], r['auto'], r['reject']))
+                    if not getattr(self, 'ignore', False):
+                        self._routes.append(DnsRoute('new', *self.added[-1], enabled=not r.get('disable')))
 
 
 def route(index, group, interface, reject=False):
@@ -49,6 +60,28 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(router.added, [('domain-list0', 'Wireguard1', True, True)])
         self.assertEqual(router.deleted, ['domain-list1', 'domain-list2'])
         self.assertEqual(result['rules_moved'], 1)
+
+    def test_disabled_rule_survives_merge(self):
+        r = FakeRouter([DomainGroup('a', 'A'), DomainGroup('b', 'B')],
+                       [DnsRoute('1', 'b', 'wg', True, True, False)])
+        r.merge_groups('a', ['b'])
+        self.assertEqual(r.dns_routes(), [DnsRoute('new', 'a', 'wg', True, True, False)])
+
+    def test_conflicting_flags_do_not_change_lists(self):
+        r = FakeRouter([DomainGroup('a', 'A'), DomainGroup('b', 'B', ['b.org'])],
+                       [DnsRoute('1', 'a', 'wg'), DnsRoute('2', 'b', 'wg', reject=True)])
+        with self.assertRaises(KeeneticError):
+            r.merge_groups('a', ['b'])
+        self.assertFalse(r.deleted or r.added or r.get_group('a').entries)
+
+    @patch('services.keenetic.ROUTE_READBACK_TIMEOUT', 0)
+    def test_source_kept_on_unconfirmed_write(self):
+        r = FakeRouter([DomainGroup('a', 'A'), DomainGroup('b', 'B')],
+                       [DnsRoute('1', 'b', 'wg')])
+        r.ignore = True
+        with self.assertRaises(KeeneticError):
+            r.merge_groups('a', ['b'])
+        self.assertFalse(r.deleted)
 
     def test_over_limit_changes_nothing(self):
         half = MAX_GROUP_ENTRIES // 2 + 1

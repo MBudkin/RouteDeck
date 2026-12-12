@@ -14,6 +14,9 @@ import threading
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from services.capture.netutil import domain_suffixes
+
 BROWSER = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'Google/Chrome/Application/chrome.exe'
 
 
@@ -23,6 +26,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             html = (ROOT / 'templates/index.html').read_text('utf-8')
             html = html.replace('{{ app_name }}', 'RouteDeck').replace('{{ app_version }}', 'test')
             html = html.replace('{{ app_name|tojson }}', json.dumps('RouteDeck'))
+            html = html.replace('{{ domain_suffixes|tojson }}', json.dumps(domain_suffixes()))
             suite = 'ip' if self.path.startswith('/ip-test') else 'dns' if self.path.startswith('/dns-test') else 'capture'
             html = html.replace('</head>', f'<script src="/tests/browser_{suite}.js"></script></head>')
             content = html.encode('utf-8')
@@ -54,7 +58,7 @@ if __name__ == '__main__':
         try:
             extra = [f'--screenshot={args.screenshot}', f'--window-size={args.width},{args.height}'] if args.screenshot else []
             run = subprocess.run([str(BROWSER), '--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-                                  f'--user-data-dir={profile}', '--virtual-time-budget=3000', '--dump-dom',
+                                  f'--user-data-dir={profile}', '--virtual-time-budget=6000', '--dump-dom',
                                   *extra, f'http://127.0.0.1:{server.server_port}/{args.suite}-test' + (f'?preview=1&view={args.view}&theme={args.theme}' if extra else '')], capture_output=True, timeout=45)
             html = run.stdout.decode('utf-8', errors='replace')
             report = re.search(r'<pre id="test-report">(.*?)</pre>', html, re.S)

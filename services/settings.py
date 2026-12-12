@@ -14,6 +14,7 @@ import os
 import sys
 import threading
 import uuid
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -57,8 +58,9 @@ def _protect(secret: str) -> str:
     if sys.platform == 'win32':
         try:
             return 'dpapi:' + base64.b64encode(_dpapi(raw, True)).decode()
-        except OSError:
-            logger.warning('DPAPI недоступен, пароль сохранён без шифрования')
+        except OSError as exc:
+            raise ValueError('Windows не удалось защитить пароль. Изменения не сохранены. '
+                             'Проверьте доступ к профилю Windows и повторите попытку.') from exc
     return 'b64:' + base64.b64encode(raw).decode()
 
 
@@ -143,9 +145,20 @@ class Settings:
         found = self._find(router_id or self._active)
         return dict(found) if found else dict(ROUTER_DEFAULTS, id='')
 
+    @contextmanager
+    def _edit(self):
+        with self._lock:
+            routers, active = [r.copy() for r in self._routers], self._active
+            try:
+                yield
+                self._save()
+            except Exception:
+                self._routers, self._active = routers, active
+                raise
+
     def save_router(self, router_id: Optional[str] = None, **values) -> str:
         """Сохраняет настройки роутера; без router_id создаёт новый и делает его активным."""
-        with self._lock:
+        with self._edit():
             router = self._find(router_id) if router_id else None
             if router_id and router is None:
                 raise ValueError('Роутер не найден — обновите страницу')
@@ -156,24 +169,21 @@ class Settings:
             for key, value in values.items():
                 if key in ROUTER_DEFAULTS and value is not None:
                     router[key] = value.strip() if isinstance(value, str) and key != 'router_password' else value
-            self._save()
             return router['id']
 
     def select(self, router_id: str) -> None:
-        with self._lock:
+        with self._edit():
             if not self._find(router_id):
                 raise ValueError('Роутер не найден — обновите страницу')
             self._active = router_id
-            self._save()
 
     def delete_router(self, router_id: str) -> None:
-        with self._lock:
+        with self._edit():
             if not self._find(router_id):
                 raise ValueError('Роутер не найден — обновите страницу')
             self._routers = [r for r in self._routers if r['id'] != router_id]
             if self._active == router_id:
                 self._active = self._routers[0]['id'] if self._routers else ''
-            self._save()
 
     # --- совместимость: ключи активного роутера ---
 
